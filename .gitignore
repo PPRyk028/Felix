@@ -1,0 +1,47 @@
+/build*/
+/cmake-build*/
+
+# CMake-generated files (including accidental in-source builds).
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+/Testing/
+/Makefile
+/build.ninja
+/.ninja_deps
+/.ninja_log
+compile_commands.json
+CMakeUserPresets.json
+
+# Compiled outputs.
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.pch
+
+# IDE and editor-local files.
+.vs/
+.vscode/
+.idea/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.user
+*.suo
+
+# Temporary files.
+*.tmp
+*.temp
+*.swp
+*.swo
+*~

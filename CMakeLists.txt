@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.20)
+project(BuroEngine VERSION 0.1.0 LANGUAGES CXX)
+
+add_library(physics_math INTERFACE)
+target_include_directories(physics_math INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(physics_math INTERFACE cxx_std_20)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+enable_testing()
+add_executable(math_tests tests/math_tests.cpp)
+target_link_libraries(math_tests PRIVATE physics_math)
+if(MSVC)
+    target_compile_options(math_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(math_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME math_tests COMMAND math_tests)
