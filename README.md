@@ -1,10 +1,11 @@
 # Buro Engine
 
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
-header-only `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties,
-independent rigid-body dynamics, and convex support mapping, with no dependencies.
-Collision detection algorithms, constraint solvers, and soft-body simulation are
-outside the current scope.
+`Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
+dynamics, convex support mapping, and 3D GJK distance queries, with no dependencies.
+Math, dynamics, and support mapping are header-only; GJK has a compiled numerical
+implementation. EPA, contact response, constraint solvers, and soft-body simulation
+are outside the current scope.
 
 ## Build and test
 
@@ -24,9 +25,10 @@ Link the `physics_math` interface target to use the headers and C++20 requiremen
 The math APIs are in `physics::math`; include the relevant `physics/math/*.h` header.
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
 `physics/dynamics/`. Link `physics_geometry` for convex support APIs in
-`physics::geometry` under `physics/geometry/`. All three test executables
-(`math_tests`, `rigid_body_tests`, `support_tests`) check failures without `assert`
-and build with warnings treated as errors.
+`physics::geometry` under `physics/geometry/`, including the compiled GJK library.
+All four test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
+`gjk_tests`) check failures without `assert` and build with warnings treated as
+errors, as does the compiled geometry library.
 
 ## Mathematical conventions
 
@@ -206,4 +208,94 @@ check membership and direction scaling, and cover all nine ordered shape pairs
 under nontrivial rotations/translations. They also verify invariance under a
 common world transform, zero/tied directions, subnormal/large directions, and
 unequal dimensions. Witnesses are available for future barycentric recovery;
-GJK, EPA, simplex evolution, and collision response are not implemented.
+EPA and collision response are not implemented.
+
+## GJK distance queries
+
+`gjk_distance(a, b, b_to_a, options)` uses the same precomputed relative transform
+and A-local coordinate convention as `support_minkowski`. Shapes must hold valid
+values and the relative rotation must be unit. The function checks finite
+transform components and valid numerical options at entry. It allocates no heap
+memory and uses at most four support vertices. The substantial non-template
+numerical implementation lives in `src/geometry/gjk.cpp`; link `physics_geometry`.
+
+`GJKSimplex` retains up to four complete `SupportPoint` values, active weights,
+and a count. `reduce_simplex(simplex)` independently computes the closest point
+to the origin, reduces active vertices, and assigns nonnegative barycentric
+weights summing approximately to one. It returns an optional `SimplexClosest`;
+failure leaves the input unchanged. Input witness coordinates must be finite and
+preserve `w = a - b`; active Minkowski coordinates and count are checked.
+
+Reduction exhaustively considers vertices, segment interiors, and triangle
+interiors, then tests strict tetrahedral enclosure. Segment projection is clamped
+through explicit endpoint tests without squaring a tiny or huge edge length.
+Triangle barycentrics use the plane normal. Coincident, collinear, thin, and
+coplanar features reduce to valid lower-dimensional candidates. Exact rounded
+distance ties retain the first candidate in vertex/edge/face index order.
+
+Simplex coordinates are divided by their maximum absolute component before
+geometric calculations. With `g = 128 * double_epsilon`, triangle area is compared
+with `g * edge_scale^2`; edges below `g` in normalized coordinates are unresolved
+for face calculations. A normalized tetrahedron must have determinant magnitude
+above `8*g`, and every barycentric weight must exceed `(8*g)/abs(determinant)` to
+certify strict enclosure. This conservative volume error allowance prevents thin
+tetrahedra or boundary points from being labeled strictly enclosing.
+
+For the query, let `S` be the maximum of A's extent, B's extent, and the largest
+absolute relative translation component. Extent means sphere radius, maximum box
+half-extent, or capsule radius plus segment half-length. Define the length
+roundoff budget `E = 256 * double_epsilon * S`. It must be representable and
+positive. No arbitrary minimum physical size is imposed.
+
+The simplex and reconstructed witnesses provide an upper bound padded by `E`.
+Each opposite-closest-point support query provides a lower bound
+`max(0, -dot(direction, support.w) - E)`; the strongest lower bound is retained.
+Scaled dot products avoid unnecessary intermediate overflow. Nonfinite or
+contradictory bounds are numerical failure, never convergence.
+
+`GJKOptions` separates these controls:
+
+- Distance accuracy: absolute length tolerance (default zero) plus relative
+  distance tolerance (default `1e-8`, requesting roughly eight relative digits).
+  The effective allowed bound gap also includes `4*E` for numerical roundoff.
+- Proximity: absolute length tolerance (default zero) plus relative proximity
+  tolerance (default `1024*double_epsilon`) times `S`.
+- Support-query budget: default 128, including initialization. Zero returns
+  `NoConvergence` without support queries; negative limits are invalid.
+
+Initialization uses the relative center direction, choosing +X only when centers
+coincide exactly. A separated result requires the lower bound to exceed the
+proximity tolerance and the bound gap to meet effective distance accuracy.
+Duplicate support points and four consecutive upper-bound stalls are explicit
+`NoConvergence` exits unless bounds have already justified convergence. The last
+permitted support point is reduced before exhaustion is reported.
+
+`GJKResult` retains the final simplex, support-query count (`iterations`), distance,
+lower/upper bounds, A-local `point_a`/`point_b`, and an optional A-to-B unit normal:
+
+| Status | Meaning and valid fields |
+| --- | --- |
+| `Separated` | Reliable positive separation, converged finite bounds, barycentric witnesses, and unit normal. Distance equals witness separation. |
+| `WithinTolerance` | Upper bound is within proximity tolerance; reported distance is zero. Touching, shallow gaps, and overlap are indistinguishable. No normal. |
+| `OriginEnclosed` | A reliable nondegenerate tetrahedron strictly encloses the origin. Distance and bounds are zero; full simplex retained. No normal. |
+| `NoConvergence` | Budget, stagnation, or unresolved geometry prevented certification. Finite bounds and witnesses, if available, are best estimates, not converged answers. No normal. |
+| `NumericalFailure` | Invalid options/transform or unreliable/unrepresentable arithmetic. Distance and bounds are NaN; witnesses are invalid. Final simplex/count remain diagnostic. |
+
+Zero-distance barycentric witnesses need not be surface contact points. A future
+EPA initializer must inspect the actual simplex: zero distance can leave a
+segment or triangle, and four vertices alone do not establish a valid polytope.
+No vertices are fabricated for EPA; no penetration depth is computed.
+
+The algorithm uses ordinary double arithmetic with conservative local error
+allowances, not exact predicates or interval arithmetic. Very ill-conditioned
+geometry, extreme component ratios, lost small separations, underflowed error
+budgets, or overflowing transforms can produce `NoConvergence` or
+`NumericalFailure`. Supported arithmetic must remain representable; tests include
+physical scales from `1e-100` to `1e100`, rather than promising universal absolute
+accuracy. Degenerate simplex geometry is handled explicitly; ambiguous numerical
+termination is never reinterpreted as separation.
+
+Tests cover every simplex feature and degeneracy, barycentric reconstruction,
+randomized convex optimality certificates, analytical shape distances, independent
+point/segment-to-box and segment-to-segment references, all ordered shape pairs,
+rigid invariance, witness swapping, near-touching/overlap, and failure semantics.
