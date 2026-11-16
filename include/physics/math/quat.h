@@ -1,6 +1,11 @@
 #pragma once
 
 #include "physics/math/mat3.h"
+#include "physics/math/vec3.h"
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
 
 namespace physics::math {
 

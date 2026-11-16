@@ -1,6 +1,7 @@
 #pragma once
 
 #include "physics/math/quat.h"
+#include "physics/math/vec3.h"
 
 namespace physics::math {
 

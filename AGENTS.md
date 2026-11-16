@@ -16,6 +16,9 @@
   rigid-body, PGS, and XPBD work must have focused mathematical tests; do not
   scaffold those systems before they are requested.
 - Tests must run in Release builds and return nonzero on failure.
+- Follow Include What You Use (IWYU): each header must directly include the headers
+  defining the types, functions, and declarations it uses. Avoid relying on
+  transitive includes. Keep includes minimal and avoid unnecessary dependencies.
 
 Preserve Git history. Never rewrite commits, delete tags, force-push, or execute destructive Git operations without explicit user authorization. Create milestone tags only when explicitly requested.
 
