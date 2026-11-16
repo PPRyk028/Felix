@@ -1,9 +1,10 @@
 # Buro Engine
 
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
-header-only `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, and
-independent rigid-body dynamics, with no dependencies. Collision detection,
-constraint solvers, and soft-body simulation are outside the current scope.
+header-only `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties,
+independent rigid-body dynamics, and convex support mapping, with no dependencies.
+Collision detection algorithms, constraint solvers, and soft-body simulation are
+outside the current scope.
 
 ## Build and test
 
@@ -22,8 +23,10 @@ was used for local verification with the portable LLVM-MinGW toolchain.
 Link the `physics_math` interface target to use the headers and C++20 requirement.
 The math APIs are in `physics::math`; include the relevant `physics/math/*.h` header.
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
-`physics/dynamics/`. Both `math_tests` and `rigid_body_tests` check failures without
-`assert` and build with warnings treated as errors.
+`physics/dynamics/`. Link `physics_geometry` for convex support APIs in
+`physics::geometry` under `physics/geometry/`. All three test executables
+(`math_tests`, `rigid_body_tests`, `support_tests`) check failures without `assert`
+and build with warnings treated as errors.
 
 ## Mathematical conventions
 
@@ -141,3 +144,66 @@ static bodies, transformed inertia, force/torque accumulation, and atomic step
 failure. A torque-free asymmetric-body test measures maximum relative angular
 momentum and energy drift over one second at 200, 400, and 800 steps, checking
 approximate conservation and decreasing error under time-step refinement.
+
+## Convex support mapping
+
+Shapes contain only local geometry, centered at the origin:
+
+- `Sphere(radius)`: positive finite radius.
+- `Box(half_extents)`: positive finite X/Y/Z half-extents; axis-aligned locally.
+  These differ from the full side lengths used for box mass properties.
+- `Capsule(radius, half_length)`: positive finite radius and nonnegative finite
+  half-length of the central segment, excluding caps. Segment endpoints are
+  `(0, -half_length, 0)` and `(0, +half_length, 0)` along local Y. Zero half-length
+  is a sphere. The sum of radius and half-length must also be finite.
+
+Constructors throw `std::invalid_argument` for invalid or unrepresentable
+dimensions. Private dimensions and read-only accessors preserve these invariants;
+queries do not repeatedly validate them. `ConvexShape` is a fixed-size
+`std::variant<Sphere, Box, Capsule>`; it must hold a value when queried, including
+after any attempted emplacement that throws. No shape hierarchy or dynamic
+allocation is used in support queries. Geometry depends only on the math module.
+
+`support_local(shape, direction)` is overloaded for the three shapes and the
+variant. It returns a point maximizing the dot product with the finite local
+direction. Sphere support is `radius * unit(direction)`. Box support chooses each
+signed half-extent. Capsule support adds the signed segment endpoint to the
+spherical radial support. Support points need not be unique:
+
+- A zero sphere direction chooses `(radius, 0, 0)`.
+- Zero box components choose positive half-extents, including negative zero;
+  an entirely zero direction therefore chooses the positive vertex.
+- A capsule direction with zero Y chooses the positive segment endpoint. Its
+  zero direction returns `(radius, half_length, 0)`.
+
+Only exact zero selects the zero-direction policy. No epsilon cutoff discards
+valid small directions. Radial directions are scaled by their largest component
+before normalization, handling subnormal directions and directions whose norms
+would overflow. Box sign selection uses the original components directly.
+
+`support_minkowski(a, b, b_to_a, direction_a)` queries the Minkowski difference
+in **A-local coordinates**. Compute `b_to_a = inverse(world_from_a) * world_from_b`
+once outside a repeated query loop. The function queries A along `direction_a`,
+rotates the opposite direction into B-local coordinates using the conjugate of
+the relative rotation, queries B, and transforms B's witness into A-local space.
+The returned `SupportPoint` contains `a`, `b`, and `w = a - b`, all in A-local
+space. Translations affect witness points, not directions. The relative quaternion
+must be unit, following the existing transform contract.
+
+Pair queries rescale the direction before rotation to avoid unnecessary overflow
+and underflow from its overall magnitude. All finite direction magnitudes are
+accepted under the finite-input contract, but component ratios below the range
+of `double` may round to zero during rescaling; cancellation and rotation rounding
+can affect choices near tied maxima. Positive direction scaling is invariant up
+to this rounding and requires that the scaled input itself remain representable.
+Dimensions, transforms, transformed witnesses, and their difference must permit
+representable intermediate arithmetic. Extreme geometry/translations can still
+overflow or lose small separations through cancellation; this layer provides no
+extended-precision or error-bound framework.
+
+Support tests compare analytical support values and independent surface samples,
+check membership and direction scaling, and cover all nine ordered shape pairs
+under nontrivial rotations/translations. They also verify invariance under a
+common world transform, zero/tied directions, subnormal/large directions, and
+unequal dimensions. Witnesses are available for future barycentric recovery;
+GJK, EPA, simplex evolution, and collision response are not implemented.
