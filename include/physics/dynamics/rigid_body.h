@@ -6,7 +6,6 @@
 #include "physics/math/vec3.h"
 
 #include <cmath>
-#include <optional>
 
 namespace physics::dynamics {
 
