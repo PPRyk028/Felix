@@ -2,10 +2,11 @@
 
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
 `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
-dynamics, convex support mapping, and 3D GJK distance queries, with no dependencies.
-Math, dynamics, and support mapping are header-only; GJK has a compiled numerical
-implementation. EPA, contact response, constraint solvers, and soft-body simulation
-are outside the current scope.
+dynamics, convex support mapping, 3D GJK distance queries, and internal EPA seed
+construction, with no dependencies. Math, dynamics, and support mapping are
+header-only; GJK and seed construction have compiled numerical implementations.
+EPA penetration iteration, contact response, constraint solvers, and soft-body
+simulation are outside the current scope.
 
 ## Build and test
 
@@ -26,9 +27,10 @@ The math APIs are in `physics::math`; include the relevant `physics/math/*.h` he
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
 `physics/dynamics/`. Link `physics_geometry` for convex support APIs in
 `physics::geometry` under `physics/geometry/`, including the compiled GJK library.
-All four test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
-`gjk_tests`) check failures without `assert` and build with warnings treated as
-errors, as does the compiled geometry library.
+All five test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
+`gjk_tests`, `epa_seed_tests`) check failures without `assert` and build with
+warnings treated as errors, as does the compiled geometry library. The seed test
+alone has a private include path to `src/` for testing the internal EPA header.
 
 ## Mathematical conventions
 
@@ -208,7 +210,7 @@ check membership and direction scaling, and cover all nine ordered shape pairs
 under nontrivial rotations/translations. They also verify invariance under a
 common world transform, zero/tied directions, subnormal/large directions, and
 unequal dimensions. Witnesses are available for future barycentric recovery;
-EPA and collision response are not implemented.
+EPA penetration iteration and collision response are not implemented.
 
 ## GJK distance queries
 
@@ -281,8 +283,8 @@ lower/upper bounds, A-local `point_a`/`point_b`, and an optional A-to-B unit nor
 | `NoConvergence` | Budget, stagnation, or unresolved geometry prevented certification. Finite bounds and witnesses, if available, are best estimates, not converged answers. No normal. |
 | `NumericalFailure` | Invalid options/transform or unreliable/unrepresentable arithmetic. Distance and bounds are NaN; witnesses are invalid. Final simplex/count remain diagnostic. |
 
-Zero-distance barycentric witnesses need not be surface contact points. A future
-EPA initializer must inspect the actual simplex: zero distance can leave a
+Zero-distance barycentric witnesses need not be surface contact points. The
+internal EPA seed builder inspects the actual simplex: zero distance can leave a
 segment or triangle, and four vertices alone do not establish a valid polytope.
 No vertices are fabricated for EPA; no penetration depth is computed.
 
@@ -299,3 +301,99 @@ Tests cover every simplex feature and degeneracy, barycentric reconstruction,
 randomized convex optimality certificates, analytical shape distances, independent
 point/segment-to-box and segment-to-segment references, all ordered shape pairs,
 rigid invariance, witness swapping, near-touching/overlap, and failure semantics.
+
+## Internal EPA seed construction (Step 3.3A)
+
+`src/geometry/epa_seed.h` and `.cpp` implement only a verified starting hull.
+There is no public EPA header, penetration-depth query, contact normal, or contact
+point computation. All vertices, witnesses, and face geometry remain A-local.
+`build_epa_seed(a, b, b_to_a, gjk, limits)` requires the GJK result and its support
+vertices to come from exactly that shape pair and relative transform. Witness
+provenance is a caller contract; finiteness and `w = a - b` are checked.
+
+`Separated`, `NoConvergence`, and `NumericalFailure` GJK results return
+`IneligibleGJK` without support queries. `WithinTolerance` and `OriginEnclosed`
+are eligible, but neither is accepted as proof. Every successful result is
+independently checked as a three-dimensional, closed, outward-oriented convex
+polytope that strictly encloses the origin beyond its uncertainty margin.
+
+The fixed-size internal representation contains:
+
+- `SeedHull`: at most 32 complete `SupportPoint` vertices and 64 triangular faces,
+  active counts, a coordinate scale, and an interior reference point.
+- `SeedFace`: three vertex indices, an outward unit normal, and a signed plane
+  offset in physical length units. These are hull planes, not penetration output.
+- `SeedEdge`: a directed pair of indices for horizon construction.
+- `SeedResult`: explicit status, support-query count, and an optional hull present
+  only on `Success`. Failure never exposes partial geometry as a certified seed.
+
+The default support budget is 64 queries, including candidate acquisition. Limits
+can be lowered within the fixed capacities. A triangular closed convex hull with
+32 vertices has 60 faces; 64 face slots and 192 temporary directed edges provide
+bounded local construction storage. Workspace exhaustion is explicit rather than
+allocating. These are tested seed limits, not a promise that every configuration
+will fit or converge. No allocation occurs inside construction loops.
+
+Original candidates are deduplicated, keeping the first witness at a tied
+position. A reliable triangle samples both normal directions. A segment uses a
+least-aligned coordinate axis to form a stable perpendicular frame, then samples
+three directions 120 degrees apart in that plane. A point, or an unresolved
+segment, samples the six coordinate directions. Coordinate directions are also a
+bounded fallback when the first samples do not yield reliable volume.
+
+An exhaustive search over at most 32 candidates selects the largest reliably
+nonzero tetrahedral volume, not necessarily the first four or an enclosing four.
+Its centroid establishes outward orientation. This reference is kept separate
+from the Minkowski origin and remains inside subsequent enlarged hulls. An
+already enclosing tetrahedron is accepted only after full validation. Otherwise,
+remaining candidates are inserted, then the most clearly violated origin-side
+face drives additional support queries. Exact selection ties retain the earliest
+face. A duplicate or insufficient support-plane progress cannot mean success.
+
+Insertion identifies visible faces, cancels opposite directed edges, and orders
+the remaining horizon into one closed loop. Open chains, branches, disconnected
+loops, duplicate edges, degenerate replacement faces, and inconsistent orientation
+are rejected. Retained faces and replacement fans are built in a bounded temporary
+hull; unused interior vertices are compacted without altering retained witnesses.
+The old hull is replaced only after the new one passes validation.
+
+Validation checks distinct finite witnesses, nondegenerate faces, winding and
+normal/offset agreement, the inward reference point, all vertex/plane convexity
+conditions, exactly two oppositely oriented faces per edge, connectedness, and
+the spherical Euler relation `F = 2*V - 4`. Final certification additionally
+requires every outward signed offset to be strictly positive beyond its margin.
+The internal tetrahedron, horizon ordering, insertion, and validator primitives
+are testable separately and available for reuse by Step 3.3B.
+
+Predicates use coordinates divided by scale `S`, which includes geometry extents,
+relative translation, witnesses, and Minkowski coordinates in the full builder.
+For point-only primitives it is derived from their supplied coordinates. With
+`p = 256*double_epsilon`, local edge scale `L`, and double-area magnitude `A`:
+
+- Witness and duplicate-position allowances are normalized lengths of `p`.
+- A face needs `A > 128*epsilon*L^2 + 4*p*L`.
+- A tetrahedron needs determinant magnitude above
+  `1024*epsilon*L^3 + 8*p*L^2`.
+- Plane-side margin is `p*(1 + 8*L^2/A)`, accounting for normal conditioning.
+  Physical length margins multiply this by `S`.
+
+There is no universal minimum physical size or geometric inflation. Unrepresentable
+error budgets, severe conditioning, or lost signs cause explicit failure; these
+are conservative double-precision predicates, not exact arithmetic. Very shallow
+overlap or near contact can remain unresolved. Seed failure alone does not classify
+separation, touching, or penetration.
+
+Statuses distinguish `Success`, `IneligibleGJK`, `NoEnclosingSeed` (duplicates,
+insufficient progress, or no reliable volume/enclosure), `NoConvergence` (query
+budget exhausted), `CapacityExceeded`, and `NumericalFailure` (invalid inputs or
+unreliable geometric computation). Invalid limits outside the fixed workspace are
+numerical input errors. Successful size is available from the optional hull counts.
+
+Tests independently verify topology and geometry, all simplex dimensions,
+transactional failures, exact/near contacts, and a six-vertex octahedron with no
+strictly enclosing four-point subset. Fixed-seed random tests require at least
+95% success in analytically guaranteed, well-conditioned overlaps, with half
+starting from one-point GJK results; the current 120 cases all succeed. Additional
+random sphere contacts and rotated-box separating-plane cases forbid false
+success. Tests cover physical scales from `1e-100` to `1e100` and run under the
+available undefined-behavior sanitizer as an additional verification step.
