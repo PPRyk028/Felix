@@ -47,21 +47,38 @@ The last path is for Visual Studio's multi-configuration generator; with Ninja
 or MinGW Makefiles, run `.\build-viewer\viewer\buro_viewer.exe`. As with the
 physics tests, MinGW runtime DLLs must be on `PATH`, or configure static runtime
 linking with `-DCMAKE_EXE_LINKER_FLAGS=-static`. An OpenGL 3.3-capable graphics
-driver is required. The 800 × 600 **Buro Viewer** window draws an orange triangle
-on a dark background, resizes its framebuffer viewport, and exits with Escape
-or the window's close button.
+driver is required. The 800 × 600 **Buro Viewer** window displays one rotating,
+unit-side cube with local-position colors on a dark background. Left/Right orbit
+horizontally, Up/Down change elevation, W moves closer, S moves farther, and
+Escape or the window's close button exits. Camera movement uses elapsed frame
+time; elevation is limited to ±1.4 radians to avoid the world-up singularity and
+distance stays at least 1.2 units to keep the eye outside the cube. The camera
+initially looks at the origin from distance 4 and elevation 25 degrees.
 
 GLFW 3.5.1 creates the window/context and handles input/events. It is fetched
 from the official source archive with a pinned SHA-256; the first enabled
 configure requires network access. Vendored GLAD2 2.0.8 code loads OpenGL 3.3
 Core function pointers through GLFW; building needs no Python or generator.
-OpenGL executes the rendering commands: CPU vertices are uploaded to a VBO;
-the VAO records attribute 0's three-float layout. The vertex shader writes clip
-coordinates, the fragment shader supplies a constant color, and the linked
-program draws three vertices with `GL_TRIANGLES`. Each frame clears the back
-buffer, draws, then swaps buffers for display.
+OpenGL executes the rendering commands: 36 CPU vertices describe six outward-wound
+cube faces in one VBO; the VAO records attribute 0's three-float layout. The
+embedded vertex shader applies `Projection * View * Model * local_position`
+using three separate uniforms, and the fragment shader interpolates local-position
+colors. Model is a slow positive rotation about world +Y, View places the orbit
+camera looking down its local -Z axis, and Projection provides a 50-degree
+vertical perspective with near/far planes 0.1/100 and OpenGL NDC depth `[-1, 1]`.
 
-The viewer links only GLFW and GLAD, keeping graphics dependencies out of the
+Buro math uses double precision, right-handed Y-up coordinates, column vectors,
+and row-major `Mat3` storage. The viewer explicitly copies matrix elements into
+column-major `std::array<float, 16>` upload buffers; `glUniformMatrix4fv` uses
+`GL_FALSE`, with no reinterpretation of Buro matrix memory. A 24-bit depth buffer
+is requested and depth testing determines occlusion. Each frame clears color and
+depth, draws `GL_TRIANGLES`, then swaps buffers. The framebuffer-size callback
+updates the viewport and the projection uses current framebuffer pixel dimensions,
+preserving aspect on resize. A zero-sized minimized framebuffer skips drawing and
+waits for events without accumulating idle camera motion.
+
+The viewer links GLFW, GLAD, and the header-only `physics_math` primitives; it
+does not link dynamics or geometry. Graphics dependencies remain outside the
 physics libraries. `BURO_BUILD_VIEWER` defaults to `OFF`: physics-only builds
 fetch no graphics dependencies and retain the existing eight CTest suites. The
 interactive viewer is not registered as a CTest test.

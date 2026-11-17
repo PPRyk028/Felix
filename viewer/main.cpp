@@ -1,12 +1,67 @@
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
 
+#include "physics/math/mat3.h"
+#include "physics/math/quat.h"
+#include "physics/math/transform.h"
+#include "physics/math/vec3.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <numbers>
 #include <string>
 
 namespace {
+
+using physics::math::Vec3;
+using Mat4 = std::array<float, 16>; // Column-major storage, multiplying column vectors.
+
+Mat4 model_matrix(const physics::math::Transform& transform) {
+    const physics::math::Mat3 rotation = physics::math::to_mat3(transform.rotation);
+    Mat4 matrix{};
+    // Buro Mat3 has row-major storage. Copy by mathematical row/column, never
+    // reinterpret its memory as the column-major OpenGL upload format.
+    for (std::size_t column = 0; column < 3; ++column) {
+        for (std::size_t row = 0; row < 3; ++row) {
+            matrix[4 * column + row] = static_cast<float>(rotation(row, column));
+        }
+    }
+    matrix[12] = static_cast<float>(transform.translation.x);
+    matrix[13] = static_cast<float>(transform.translation.y);
+    matrix[14] = static_cast<float>(transform.translation.z);
+    matrix[15] = 1.0f;
+    return matrix;
+}
+
+// Looks at the origin along camera-local -Z. The orbit's positive distance and
+// clamped elevation guarantee a nonzero eye and a nondegenerate up basis.
+Mat4 view_matrix(Vec3 eye) {
+    const Vec3 forward = *physics::math::normalized(-eye);
+    const Vec3 right = *physics::math::normalized(physics::math::cross(forward, {0.0, 1.0, 0.0}));
+    const Vec3 up = physics::math::cross(right, forward);
+    return {static_cast<float>(right.x), static_cast<float>(up.x), static_cast<float>(-forward.x), 0.0f,
+            static_cast<float>(right.y), static_cast<float>(up.y), static_cast<float>(-forward.y), 0.0f,
+            static_cast<float>(right.z), static_cast<float>(up.z), static_cast<float>(-forward.z), 0.0f,
+            static_cast<float>(-physics::math::dot(right, eye)),
+            static_cast<float>(-physics::math::dot(up, eye)),
+            static_cast<float>(physics::math::dot(forward, eye)), 1.0f};
+}
+
+// Positive framebuffer aspect; right-handed OpenGL depth maps -near/-far to
+// NDC -1/+1 after division by clip W = -camera Z.
+Mat4 projection_matrix(double aspect) {
+    constexpr double vertical_fov = 50.0 * std::numbers::pi / 180.0;
+    constexpr double near_plane = 0.1, far_plane = 100.0;
+    const double focal = 1.0 / std::tan(vertical_fov / 2.0);
+    return {static_cast<float>(focal / aspect), 0.0f, 0.0f, 0.0f,
+            0.0f, static_cast<float>(focal), 0.0f, 0.0f,
+            0.0f, 0.0f, static_cast<float>((far_plane + near_plane) / (near_plane - far_plane)), -1.0f,
+            0.0f, 0.0f, static_cast<float>(2.0 * far_plane * near_plane / (near_plane - far_plane)), 0.0f};
+}
 
 GLuint compile_shader(GLenum type, const char* source) {
     const GLuint shader = glCreateShader(type);
@@ -34,14 +89,20 @@ GLuint compile_shader(GLenum type, const char* source) {
 GLuint create_program() {
     constexpr const char* vertex_source = R"glsl(#version 330 core
 layout (location = 0) in vec3 position;
+uniform mat4 u_model;
+uniform mat4 u_view;
+uniform mat4 u_projection;
+out vec3 local_color;
 void main() {
-    gl_Position = vec4(position, 1.0);
+    gl_Position = u_projection * u_view * u_model * vec4(position, 1.0);
+    local_color = position + vec3(0.5);
 }
 )glsl";
     constexpr const char* fragment_source = R"glsl(#version 330 core
 out vec4 fragment_color;
+in vec3 local_color;
 void main() {
-    fragment_color = vec4(1.0, 0.55, 0.2, 1.0);
+    fragment_color = vec4(local_color, 1.0);
 }
 )glsl";
 
@@ -92,6 +153,7 @@ int main() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_DEPTH_BITS, 24);
     GLFWwindow* window = glfwCreateWindow(800, 600, "Buro Viewer", nullptr, nullptr);
     if (window == nullptr) {
         std::cerr << "Could not create an OpenGL 3.3 Core window.\n";
@@ -108,6 +170,8 @@ int main() {
     }
     std::cout << "OpenGL " << glGetString(GL_VERSION) << '\n';
     glfwSwapInterval(1);
+    // Keep a short press available until glfwGetKey reads it between frames.
+    glfwSetInputMode(window, GLFW_STICKY_KEYS, GLFW_TRUE);
 
     int width = 0, height = 0;
     glfwGetFramebufferSize(window, &width, &height);
@@ -122,16 +186,42 @@ int main() {
         glfwTerminate();
         return EXIT_FAILURE;
     }
+    const GLint model_location = glGetUniformLocation(program, "u_model");
+    const GLint view_location = glGetUniformLocation(program, "u_view");
+    const GLint projection_location = glGetUniformLocation(program, "u_projection");
+    if (model_location < 0 || view_location < 0 || projection_location < 0) {
+        std::cerr << "The linked shader program is missing a required MVP uniform.\n";
+        glDeleteProgram(program);
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return EXIT_FAILURE;
+    }
+    // Six outward-CCW faces, two triangles each, unit side length. No indices.
     constexpr float vertices[] = {
-        -0.6f, -0.5f, 0.0f,
-         0.6f, -0.5f, 0.0f,
-         0.0f,  0.6f, 0.0f
+        // +Z
+        -0.5f, -0.5f,  0.5f,   0.5f, -0.5f,  0.5f,   0.5f,  0.5f,  0.5f,
+        -0.5f, -0.5f,  0.5f,   0.5f,  0.5f,  0.5f,  -0.5f,  0.5f,  0.5f,
+        // -Z
+         0.5f, -0.5f, -0.5f,  -0.5f, -0.5f, -0.5f,  -0.5f,  0.5f, -0.5f,
+         0.5f, -0.5f, -0.5f,  -0.5f,  0.5f, -0.5f,   0.5f,  0.5f, -0.5f,
+        // +X
+         0.5f, -0.5f,  0.5f,   0.5f, -0.5f, -0.5f,   0.5f,  0.5f, -0.5f,
+         0.5f, -0.5f,  0.5f,   0.5f,  0.5f, -0.5f,   0.5f,  0.5f,  0.5f,
+        // -X
+        -0.5f, -0.5f, -0.5f,  -0.5f, -0.5f,  0.5f,  -0.5f,  0.5f,  0.5f,
+        -0.5f, -0.5f, -0.5f,  -0.5f,  0.5f,  0.5f,  -0.5f,  0.5f, -0.5f,
+        // +Y
+        -0.5f,  0.5f,  0.5f,   0.5f,  0.5f,  0.5f,   0.5f,  0.5f, -0.5f,
+        -0.5f,  0.5f,  0.5f,   0.5f,  0.5f, -0.5f,  -0.5f,  0.5f, -0.5f,
+        // -Y
+        -0.5f, -0.5f, -0.5f,   0.5f, -0.5f, -0.5f,   0.5f, -0.5f,  0.5f,
+        -0.5f, -0.5f, -0.5f,   0.5f, -0.5f,  0.5f,  -0.5f, -0.5f,  0.5f
     };
     GLuint vao = 0, vbo = 0;
     glGenVertexArrays(1, &vao);
     glGenBuffers(1, &vbo);
     if (vao == 0 || vbo == 0) {
-        std::cerr << "Could not create the triangle VAO/VBO.\n";
+        std::cerr << "Could not create the cube VAO/VBO.\n";
         glDeleteBuffers(1, &vbo);
         glDeleteVertexArrays(1, &vao);
         glDeleteProgram(program);
@@ -146,15 +236,54 @@ int main() {
     glEnableVertexAttribArray(0);
     glUseProgram(program);
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
+    glEnable(GL_DEPTH_TEST);
+
+    double azimuth = std::numbers::pi / 4.0;
+    double elevation = 25.0 * std::numbers::pi / 180.0;
+    double distance = 4.0;
+    double previous_time = glfwGetTime();
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
+        glfwPollEvents();
+        const double now = glfwGetTime();
+        const double elapsed = now - previous_time;
+        previous_time = now;
         if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
             glfwSetWindowShouldClose(window, GLFW_TRUE);
         }
-        glClear(GL_COLOR_BUFFER_BIT);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (glfwWindowShouldClose(window) == GLFW_TRUE) {
+            break;
+        }
+        // Speeds are radians/second and world units/second, independent of FPS.
+        const double horizontal = (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS ? 1.0 : 0.0) -
+                                  (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS ? 1.0 : 0.0);
+        const double vertical = (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS ? 1.0 : 0.0) -
+                                (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS ? 1.0 : 0.0);
+        const double zoom = (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS ? 1.0 : 0.0) -
+                            (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS ? 1.0 : 0.0);
+        azimuth += horizontal * 1.1 * elapsed;
+        elevation = std::clamp(elevation + vertical * 1.1 * elapsed, -1.4, 1.4);
+        distance = std::max(1.2, distance + zoom * 2.0 * elapsed);
+
+        glfwGetFramebufferSize(window, &width, &height);
+        if (width <= 0 || height <= 0) {
+            glfwWaitEvents(); // Avoid spinning while minimized.
+            previous_time = glfwGetTime(); // Do not accumulate camera motion while idle.
+            continue;
+        }
+        const Vec3 eye{distance * std::cos(elevation) * std::sin(azimuth), distance * std::sin(elevation),
+                       distance * std::cos(elevation) * std::cos(azimuth)};
+        // A fixed finite axis and GLFW's elapsed time establish valid inputs.
+        const physics::math::Transform model{{}, *physics::math::from_axis_angle({0.0, 1.0, 0.0}, 0.35 * now)};
+        const Mat4 model_upload = model_matrix(model);
+        const Mat4 view_upload = view_matrix(eye);
+        const Mat4 projection_upload = projection_matrix(static_cast<double>(width) / height);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glUniformMatrix4fv(model_location, 1, GL_FALSE, model_upload.data());
+        glUniformMatrix4fv(view_location, 1, GL_FALSE, view_upload.data());
+        glUniformMatrix4fv(projection_location, 1, GL_FALSE, projection_upload.data());
+        glDrawArrays(GL_TRIANGLES, 0, 36);
         glfwSwapBuffers(window);
-        glfwPollEvents();
     }
 
     // GPU resources must be released while their context is still current.
