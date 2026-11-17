@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(BuroEngine VERSION 0.1.0 LANGUAGES CXX)
+project(BuroEngine VERSION 0.3.0 LANGUAGES CXX)
 
 add_library(physics_math INTERFACE)
 target_include_directories(physics_math INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)

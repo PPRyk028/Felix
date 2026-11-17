@@ -210,8 +210,14 @@ Support tests compare analytical support values and independent surface samples,
 check membership and direction scaling, and cover all nine ordered shape pairs
 under nontrivial rotations/translations. They also verify invariance under a
 common world transform, zero/tied directions, subnormal/large directions, and
-unequal dimensions. Witnesses are available for future barycentric recovery;
-EPA penetration iteration and collision response are not implemented.
+unequal dimensions. GJK provides distance queries and simplex witnesses. EPA
+implements seed construction, polytope expansion, and penetration-depth
+approximation through the public `epa_penetration()` API, with barycentric witness
+reconstruction. EPA witnesses are approximate convex combinations, not necessarily
+exact surface contact points. Numerical uncertainty and explicit failure statuses
+remain part of the contract; contact and near-contact configurations can remain
+unresolved. Contact manifolds, collision response, and constraint solvers remain
+unimplemented.
 
 ## GJK distance queries
 
@@ -648,4 +654,4 @@ can return `NoEnclosingSeed`, and sphere/box contact can remain unresolved in
 GJK. None is converted into a completed contact classification. Extremely shallow
 overlap, large component ratios, cancellation, and accuracy below roundoff can
 fail conservatively. Symmetric overlaps have nonunique normals and witnesses.
-This stage adds no manifolds, response, or solver and does not create `v0.3.0`.
+This stage adds no manifolds, response, or solver.
