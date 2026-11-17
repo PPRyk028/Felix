@@ -3,10 +3,10 @@
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
 `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
 dynamics, convex support mapping, 3D GJK distance queries, and internal EPA seed
-construction, with no dependencies. Math, dynamics, and support mapping are
-header-only; GJK and seed construction have compiled numerical implementations.
-EPA penetration iteration, contact response, constraint solvers, and soft-body
-simulation are outside the current scope.
+construction and polytope expansion, with no dependencies. Math, dynamics, and
+support mapping are header-only; GJK and EPA have compiled numerical implementations.
+The public penetration API, final contact witnesses, contact response, constraint
+solvers, and soft-body simulation are outside the current scope.
 
 ## Build and test
 
@@ -27,10 +27,10 @@ The math APIs are in `physics::math`; include the relevant `physics/math/*.h` he
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
 `physics/dynamics/`. Link `physics_geometry` for convex support APIs in
 `physics::geometry` under `physics/geometry/`, including the compiled GJK library.
-All five test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
-`gjk_tests`, `epa_seed_tests`) check failures without `assert` and build with
+All six test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
+`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`) check failures without `assert` and build with
 warnings treated as errors, as does the compiled geometry library. The seed test
-alone has a private include path to `src/` for testing the internal EPA header.
+and expansion tests have a private include path to `src/` for internal EPA headers.
 
 ## Mathematical conventions
 
@@ -363,7 +363,9 @@ conditions, exactly two oppositely oriented faces per edge, connectedness, and
 the spherical Euler relation `F = 2*V - 4`. Final certification additionally
 requires every outward signed offset to be strictly positive beyond its margin.
 The internal tetrahedron, horizon ordering, insertion, and validator primitives
-are testable separately and available for reuse by Step 3.3B.
+are testable separately. Storage-dependent geometry operations are shared with
+expansion through bounded spans in `src/geometry/epa_hull.h` and `.cpp`. The seed
+API, fixed capacities, constructor strategy, and failure policies are unchanged.
 
 Predicates use coordinates divided by scale `S`, which includes geometry extents,
 relative translation, witnesses, and Minkowski coordinates in the full builder.
@@ -397,3 +399,123 @@ starting from one-point GJK results; the current 120 cases all succeed. Addition
 random sphere contacts and rotated-box separating-plane cases forbid false
 success. Tests cover physical scales from `1e-100` to `1e100` and run under the
 available undefined-behavior sanitizer as an additional verification step.
+
+## Internal EPA polytope expansion (Step 3.3B)
+
+`src/geometry/epa_expand.h` and `.cpp` implement
+`GJKResult -> SeedHull -> EPAWorkspace -> expand_epa`. These are internal APIs;
+there is no public penetration query or final contact interpolation. The seed,
+shape pair, and precomputed B-to-A transform must have identical provenance.
+All geometry and complete `SupportPoint` witnesses remain A-local for `C = A - B`.
+Unit rotations and value-holding shape variants are caller contracts; finite
+transform components and numerical options are checked at entry.
+
+`EPAWorkspace` owns primary and scratch vectors, sized once at construction.
+Defaults are 512 active vertices, 1024 faces, and 1024 additional support queries.
+The workspace capacities and query options can be configured independently; the
+smaller allocated/configured capacity applies. Capacities must be at least four
+and permit representable index arithmetic; invalid construction throws
+`std::invalid_argument` before iteration. Allocation failure also occurs at setup.
+Do not resize its buffers. Active geometry occupies counted prefixes; an extra
+inactive vertex slot permits transactional insertion and retirement of old
+vertices even at the active limit. Horizon, fan, visibility, remapping, and full
+validation scratch are preallocated. Import, closest-feature selection,
+insertion, validation, and the expansion loop allocate no heap memory.
+
+Import fully validates strict seed enclosure once, checks destination capacity,
+then copies active supports, face records, interior reference, scale, and counts
+exactly. It does not regenerate geometry or support queries. The accepted seed
+constructor is unchanged. The shared span-based hull helpers contain its existing
+scaled predicates, face orientation, complete validator, directed-horizon logic,
+and witness-preserving compaction; they do not form a general mesh abstraction.
+
+The closest-feature search scans all faces for the minimum supporting-plane
+offset and all actual triangles for their closest boundary points. It reuses
+`reduce_simplex` on each triangle, remaps its weights to the original three face
+vertices, and requires agreement between global plane and triangle distances.
+A candidate must also reconstruct the plane projection. Thus an earlier coplanar
+triangle whose projection lies outside it cannot win merely by sharing the
+minimum offset. Exact eligible distance ties retain the first face. Normal
+renormalization also divides its plane offset by the same factor.
+
+Insertion identifies visible faces, cancels opposite edges, and requires one
+closed directed horizon. A preallocated candidate fan must preserve winding,
+nondegeneracy, convexity, and strict origin enclosure. New faces are checked
+against all vertices. Retained planes already satisfy the old hull invariants;
+visibility establishes their relation to the new point. When numerical scale
+increases, retained faces are reconstructed and checked again. Capacity and
+`F = 2*V - 4` are checked before committing; compaction preserves complete
+witnesses and remaps indices. Failure may alter inactive scratch, but never the
+previous active hull. The complete validator remains available for focused tests
+without repeating full global validation after every iteration.
+
+For minimum normalized plane offset `h`, scale `S`, and the largest face-side
+margin `m` defined above, closest-feature uncertainty is `E = 4*m*S`. The factor
+four covers plane/triangle comparison, barycentric reconstruction, and normal
+renormalization. The current lower estimate is `max(0, h - 4*m)*S`. A same-normal
+support query uses `Q = max(S, support coordinate/witness scale)` and uncertainty
+`E_q = max(E, 4*256*epsilon*Q)`. Its upper estimate is
+`dot(normal, support.w/Q)*Q + E_q`. The best lower estimate increases by `max`;
+the best upper estimate decreases by `min`, retaining their associated errors.
+These are conservative ordinary-double estimates, not directed-rounding interval
+certificates or exact predicates.
+
+Requested accuracy is `absolute_tolerance + relative_tolerance*best_upper`, using
+depth rather than world magnitude. Defaults are zero absolute tolerance and 1%
+relative tolerance. Success requires the historical interval gap and the current
+same-normal padded support/face gap both to meet that request, numerical
+uncertainty at most half the request, and the selected feature compatible with
+the interval. Roundoff is never added to the requested tolerance. Duplicate
+supports, stalled insertion, or exhausted limits cannot independently certify
+success. Slight bound reversal is unresolved; a larger contradiction is numerical
+failure. Neither is clamped to equality, and contradictory bounds become NaN.
+
+`EPAResult` retains additional support-query count, active counts, best diagnostic
+bounds, and uncertainty. Only `Converged` certifies its optional `EPAFeature`:
+face index, outward unit normal, physical plane offset, actual Minkowski closest
+point, three face-order barycentric weights, lower estimate, and uncertainty.
+The three corresponding complete `SupportPoint` records are also copied into
+the result. Together with the caller's transform, these are the exact internal
+inputs for Step 3.3C witness reconstruction; no final `point_a`/`point_b` contacts
+are interpolated here. There is no whole-workspace result copy.
+
+Failures distinguish `InvalidOptions`, `InvalidSeed`, `CapacityExceeded`,
+`NoConvergence` (budget, stalling, or unresolvable precision), and
+`NumericalFailure`. Finite failure bounds are diagnostics, never a converged
+penetration answer; no failure certifies a final feature. Limits are practical
+budgets, not universal guarantees. Very thin faces, near contact, extreme component
+ratios, overflow, and unrepresentable uncertainty can remain unresolved. Scales
+`1e-100` through `1e100` are tested without promising universal absolute accuracy.
+
+Tests include tetrahedron/octahedron/triangulated-box boundary features, coplanar
+interior/edge/vertex ties, exact import preservation, independent edge/topology
+checks, transactional failures, compaction, scale growth, query-prefix bound
+monotonicity, symmetry, rigid invariance, and deterministic repetitions. Analytical
+sphere, sphere-box, capsule-sphere, and capsule-capsule references, independent
+15-axis OBB SAT, and contained capsule-box zonotope references cover all nine
+ordered shape pairs. All 54 deterministic randomized overlaps converge against
+independent references. Topology checks verify supporting planes, winding,
+opposite shared edges, vertex use, and Euler's relation. Allocation counters audit
+the numerical operations in ordinary and UBSan tests; ASan supplies its own
+allocation operators and independently runs the geometric tests.
+
+For reproducibility, concentric unit spheres (true depth 2), the deterministic
+seed from the normal GJK/seed pipeline, and default 1% accuracy give:
+
+| Vertex capacity | Status | Active vertices / faces | Additional queries | Relative lower-depth error / interval width |
+| --- | --- | --- | --- | --- |
+| 32 | CapacityExceeded | 32 / 60 | 28 | 13.5748% |
+| 64 | CapacityExceeded | 64 / 124 | 60 | 6.03486% |
+| 128 | CapacityExceeded | 128 / 252 | 124 | 3.28229% |
+| 256 | CapacityExceeded | 256 / 508 | 252 | 1.58901% |
+| 512 | Converged | 409 / 814 | 405 | 0.997229% |
+
+Relative upper-depth error is about `3.05e-12` in these runs. Face capacities are
+twice the listed vertex capacity. With 512 vertices, a 10% request converges at
+39 vertices, 74 faces, and 35 queries (9.62002% gap); a 0.1% request exhausts
+capacity at 512 vertices, 1020 faces, and 508 queries (0.798699% gap). A `1e-16`
+relative request explicitly reports unresolved precision. These retained failure
+cases explain the practical 512/1024 defaults without relaxing requested accuracy.
+For a sphere, the necessary relative inradius error bound `2/V` follows from
+covering its surface by vertex caps; it is a lower limit, not a prediction of the
+algorithm's actual error or success.

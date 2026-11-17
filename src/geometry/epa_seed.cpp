@@ -1,4 +1,5 @@
 #include "epa_seed.h"
+#include "epa_hull.h"
 
 #include "physics/geometry/gjk.h"
 #include "physics/geometry/shapes.h"
@@ -13,7 +14,6 @@
 #include <cstddef>
 #include <limits>
 #include <span>
-#include <utility>
 #include <variant>
 
 namespace physics::geometry::detail {
@@ -21,180 +21,39 @@ namespace {
 
 using math::Vec3;
 
-// All predicates operate on coordinates divided by hull.scale. Position error
-// is a length allowance in that space, area/volume factors are dimensionless.
-constexpr double position_error = 256.0 * std::numeric_limits<double>::epsilon();
-constexpr double area_relative = 128.0 * std::numeric_limits<double>::epsilon();
+// Seed volume confidence remains unchanged; face predicates are shared.
 constexpr double volume_relative = 1024.0 * std::numeric_limits<double>::epsilon();
-
-bool finite(Vec3 v) {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-}
-
-double coordinate_scale(Vec3 v) {
-    return std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
-}
-
-double point_scale(const SupportPoint& p) {
-    return std::max({coordinate_scale(p.a), coordinate_scale(p.b), coordinate_scale(p.w)});
-}
-
-bool valid_point(const SupportPoint& p, double scale) {
-    if (!finite(p.a) || !finite(p.b) || !finite(p.w)) {
-        return false;
-    }
-    if (scale == 0.0) {
-        return true; // All coordinates are exactly zero.
-    }
-    return math::length(p.a / scale - p.b / scale - p.w / scale) <= position_error;
-}
 
 bool valid_limits(const SeedLimits& limits) {
     return limits.max_support_queries >= 0 && limits.max_vertices >= 0 && limits.max_faces >= 0 &&
            limits.max_vertices <= seed_vertex_capacity && limits.max_faces <= seed_face_capacity;
 }
 
-struct FaceGeometry {
-    Vec3 normal;
-    double offset; // Normalized signed length.
-    double margin; // Normalized length, including normal conditioning.
-};
+HullView seed_view(const SeedHull& hull) {
+    return {{hull.vertices.data(), static_cast<std::size_t>(hull.vertex_count)},
+            {hull.faces.data(), static_cast<std::size_t>(hull.face_count)}, hull.interior, hull.scale};
+}
 
 bool face_geometry(const SeedHull& hull, const std::array<int, 3>& indices, FaceGeometry& geometry) {
-    const Vec3 a = hull.vertices[indices[0]].w / hull.scale;
-    const Vec3 b = hull.vertices[indices[1]].w / hull.scale;
-    const Vec3 c = hull.vertices[indices[2]].w / hull.scale;
-    const Vec3 ab = b - a, ac = c - a;
-    const double edge = std::max({math::length(ab), math::length(ac), math::length(c - b)});
-    const Vec3 cross = math::cross(ab, ac);
-    const double area = math::length(cross);
-    // Relative area error plus error from subtracting rounded coordinates.
-    if (!(area > area_relative * edge * edge + 4.0 * position_error * edge)) {
-        return false;
-    }
-    geometry.normal = cross / area;
-    geometry.offset = math::dot(geometry.normal, a);
-    // Thin triangles amplify normal error. Carry that conditioning into EVERY
-    // plane-side test instead of treating a normalized normal as exact.
-    geometry.margin = position_error * (1.0 + 8.0 * edge * edge / area);
-    return finite(geometry.normal) && std::isfinite(geometry.offset) && std::isfinite(geometry.margin);
+    return hull_face_geometry(seed_view(hull), indices, geometry);
 }
 
 bool make_face(const SeedHull& hull, std::array<int, 3> indices, SeedFace& face) {
-    FaceGeometry geometry;
-    if (!face_geometry(hull, indices, geometry)) {
-        return false;
-    }
-    double inside = math::dot(geometry.normal, hull.interior / hull.scale) - geometry.offset;
-    if (inside > 0.0) {
-        std::swap(indices[1], indices[2]);
-        geometry.normal = -geometry.normal;
-        geometry.offset = -geometry.offset;
-        inside = -inside;
-    }
-    if (!(inside < -geometry.margin)) {
-        return false;
-    }
-    const double offset = geometry.offset * hull.scale;
-    if (!std::isfinite(offset)) {
-        return false;
-    }
-    face = {indices, geometry.normal, offset};
-    return true;
-}
-
-bool distinct(Vec3 a, Vec3 b, double scale) {
-    return math::length(a / scale - b / scale) > position_error;
+    return hull_make_face(seed_view(hull), indices, face);
 }
 
 } // namespace
 
 bool validate_seed_hull(const SeedHull& hull, bool require_origin_enclosure) {
     if (hull.vertex_count < 4 || hull.vertex_count > seed_vertex_capacity ||
-        hull.face_count < 4 || hull.face_count > seed_face_capacity ||
-        !std::isfinite(hull.scale) || hull.scale <= 0.0 || !finite(hull.interior) ||
-        hull.face_count != 2 * hull.vertex_count - 4) {
+        hull.face_count < 4 || hull.face_count > seed_face_capacity) {
         return false;
     }
-    for (int i = 0; i < hull.vertex_count; ++i) {
-        if (point_scale(hull.vertices[i]) > hull.scale || !valid_point(hull.vertices[i], hull.scale)) {
-            return false;
-        }
-        for (int j = 0; j < i; ++j) {
-            if (!distinct(hull.vertices[i].w, hull.vertices[j].w, hull.scale)) {
-                return false;
-            }
-        }
-    }
-    std::array<bool, seed_vertex_capacity> referenced{};
+    std::array<unsigned char, seed_vertex_capacity> referenced{};
     std::array<std::array<int, 3>, seed_face_capacity> neighbors{};
-    for (int f = 0; f < hull.face_count; ++f) {
-        const SeedFace& face = hull.faces[f];
-        for (int index : face.vertices) {
-            if (index < 0 || index >= hull.vertex_count) {
-                return false;
-            }
-            referenced[index] = true;
-        }
-        if (face.vertices[0] == face.vertices[1] || face.vertices[1] == face.vertices[2] ||
-            face.vertices[2] == face.vertices[0] || !finite(face.normal) || !std::isfinite(face.offset)) {
-            return false;
-        }
-        FaceGeometry geometry;
-        if (!face_geometry(hull, face.vertices, geometry) ||
-            math::length(face.normal - geometry.normal) > position_error ||
-            std::abs(math::length(face.normal) - 1.0) > position_error ||
-            std::abs(face.offset / hull.scale - geometry.offset) > geometry.margin ||
-            !(math::dot(face.normal, hull.interior / hull.scale) - geometry.offset < -geometry.margin) ||
-            (require_origin_enclosure && !(geometry.offset > geometry.margin))) {
-            return false;
-        }
-        for (int i = 0; i < hull.vertex_count; ++i) {
-            if (math::dot(face.normal, hull.vertices[i].w / hull.scale) - geometry.offset > geometry.margin) {
-                return false;
-            }
-        }
-        for (int e = 0; e < 3; ++e) {
-            const int start = face.vertices[e], end = face.vertices[(e + 1) % 3];
-            int same = 0, reverse = 0, neighbor = -1;
-            for (int g = 0; g < hull.face_count; ++g) {
-                for (int k = 0; k < 3; ++k) {
-                    const int u = hull.faces[g].vertices[k], v = hull.faces[g].vertices[(k + 1) % 3];
-                    if (u == start && v == end) {
-                        ++same;
-                    }
-                    if (u == end && v == start) {
-                        ++reverse;
-                        neighbor = g;
-                    }
-                }
-            }
-            if (same != 1 || reverse != 1 || neighbor == f) {
-                return false;
-            }
-            neighbors[f][e] = neighbor;
-        }
-    }
-    for (int i = 0; i < hull.vertex_count; ++i) {
-        if (!referenced[i]) {
-            return false;
-        }
-    }
-    // Edge-opposition checks reject duplicate faces and nonmanifold edges.
-    // Explicit traversal additionally rejects disconnected closed components.
-    std::array<bool, seed_face_capacity> visited{};
+    std::array<unsigned char, seed_face_capacity> visited{};
     std::array<int, seed_face_capacity> queue{};
-    int head = 0, tail = 1;
-    visited[0] = true;
-    while (head < tail) {
-        for (int neighbor : neighbors[queue[head++]]) {
-            if (!visited[neighbor]) {
-                visited[neighbor] = true;
-                queue[tail++] = neighbor;
-            }
-        }
-    }
-    return tail == hull.face_count;
+    return validate_hull(seed_view(hull), {referenced, neighbors, visited, queue}, require_origin_enclosure);
 }
 
 namespace {
@@ -274,46 +133,9 @@ SeedStatus make_seed_tetrahedron(std::span<const SupportPoint> candidates,
 }
 
 bool order_seed_horizon(std::span<SeedEdge> edges) {
-    if (edges.size() < 3 || edges.size() > 3 * seed_face_capacity) {
-        return false;
-    }
-    for (const SeedEdge& edge : edges) {
-        if (edge.start < 0 || edge.start >= seed_vertex_capacity || edge.end < 0 ||
-            edge.end >= seed_vertex_capacity || edge.start == edge.end) {
-            return false;
-        }
-        int outgoing = 0, incoming = 0;
-        for (const SeedEdge& other : edges) {
-            outgoing += other.start == edge.start ? 1 : 0;
-            incoming += other.end == edge.start ? 1 : 0;
-        }
-        if (outgoing != 1 || incoming != 1) {
-            return false;
-        }
-    }
     std::array<SeedEdge, 3 * seed_face_capacity> ordered{};
-    std::array<bool, 3 * seed_face_capacity> used{};
-    ordered[0] = edges[0];
-    used[0] = true;
-    for (std::size_t i = 1; i < edges.size(); ++i) {
-        bool found = false;
-        for (std::size_t j = 1; j < edges.size(); ++j) {
-            if (!used[j] && edges[j].start == ordered[i - 1].end) {
-                ordered[i] = edges[j];
-                used[j] = true;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            return false;
-        }
-    }
-    if (ordered[edges.size() - 1].end != ordered[0].start) {
-        return false;
-    }
-    std::copy_n(ordered.begin(), edges.size(), edges.begin());
-    return true;
+    std::array<unsigned char, 3 * seed_face_capacity> used{};
+    return order_horizon(edges, ordered, used, seed_vertex_capacity);
 }
 
 namespace {
@@ -331,7 +153,7 @@ SeedStatus insert_vertex(SeedHull& hull, const SupportPoint& point, const SeedLi
             return SeedStatus::NoEnclosingSeed;
         }
     }
-    std::array<bool, seed_face_capacity> visible{};
+    std::array<unsigned char, seed_face_capacity> visible{};
     int visible_count = 0;
     for (int f = 0; f < hull.face_count; ++f) {
         FaceGeometry geometry;
@@ -351,35 +173,12 @@ SeedStatus insert_vertex(SeedHull& hull, const SupportPoint& point, const SeedLi
     }
 
     std::array<SeedEdge, 3 * seed_face_capacity> horizon{};
+    std::array<SeedEdge, 3 * seed_face_capacity> ordered{};
+    std::array<unsigned char, 3 * seed_face_capacity> used{};
     int horizon_count = 0;
-    for (int f = 0; f < hull.face_count; ++f) {
-        if (!visible[f]) {
-            continue;
-        }
-        for (int e = 0; e < 3; ++e) {
-            const SeedEdge edge{hull.faces[f].vertices[e], hull.faces[f].vertices[(e + 1) % 3]};
-            int reverse = -1;
-            for (int j = 0; j < horizon_count; ++j) {
-                if (horizon[j].start == edge.start && horizon[j].end == edge.end) {
-                    return SeedStatus::NumericalFailure;
-                }
-                if (horizon[j].start == edge.end && horizon[j].end == edge.start) {
-                    reverse = j;
-                }
-            }
-            if (reverse >= 0) {
-                for (int j = reverse + 1; j < horizon_count; ++j) {
-                    horizon[j - 1] = horizon[j];
-                }
-                --horizon_count;
-            } else {
-                // At most three edges per active face fit in fixed storage.
-                horizon[horizon_count++] = edge;
-            }
-        }
-    }
-    if (!order_seed_horizon(std::span<SeedEdge>{horizon.data(), static_cast<std::size_t>(horizon_count)})) {
-        return SeedStatus::NumericalFailure;
+    const auto horizon_status = collect_horizon(seed_view(hull), visible, horizon, ordered, used, horizon_count);
+    if (horizon_status != SeedStatus::Success) {
+        return horizon_status;
     }
     const int face_count = hull.face_count - visible_count + horizon_count;
     if (face_count > limits.max_faces) {
@@ -405,26 +204,11 @@ SeedStatus insert_vertex(SeedHull& hull, const SupportPoint& point, const SeedLi
 
     // Expanded hulls can make an old extreme point interior. Retire unused
     // vertices and remap faces; retained SupportPoint witnesses are unchanged.
-    std::array<bool, seed_vertex_capacity> referenced{};
+    std::array<unsigned char, seed_vertex_capacity> referenced{};
     std::array<int, seed_vertex_capacity> remap{};
-    for (int f = 0; f < candidate.face_count; ++f) {
-        for (int index : candidate.faces[f].vertices) {
-            referenced[index] = true;
-        }
-    }
-    int vertex_count = 0;
-    for (int i = 0; i < candidate.vertex_count; ++i) {
-        if (referenced[i]) {
-            remap[i] = vertex_count;
-            candidate.vertices[vertex_count++] = candidate.vertices[i];
-        }
-    }
-    candidate.vertex_count = vertex_count;
-    for (int f = 0; f < candidate.face_count; ++f) {
-        for (int& index : candidate.faces[f].vertices) {
-            index = remap[index];
-        }
-    }
+    candidate.vertex_count = compact_hull_vertices(
+        {candidate.vertices.data(), static_cast<std::size_t>(candidate.vertex_count)},
+        {candidate.faces.data(), static_cast<std::size_t>(candidate.face_count)}, referenced, remap);
     if (!validate_seed_hull(candidate, false)) {
         return SeedStatus::NumericalFailure;
     }
