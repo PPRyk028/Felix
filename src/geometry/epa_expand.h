@@ -84,6 +84,9 @@ struct EPAResult {
     int face_count = 0;
     double lower_bound = std::numeric_limits<double>::quiet_NaN();
     double upper_bound = std::numeric_limits<double>::quiet_NaN();
+    // Final same-normal padded support distance; set only on Converged.
+    // Historical upper_bound may be smaller and refer to another direction.
+    double normal_separation_upper_bound = std::numeric_limits<double>::quiet_NaN();
     double uncertainty = std::numeric_limits<double>::quiet_NaN();
     // Only Converged certifies this local feature and its three full supports.
     std::optional<EPAFeature> feature{};

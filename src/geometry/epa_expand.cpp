@@ -351,6 +351,7 @@ EPAResult expand_epa(EPAWorkspace& workspace, const SeedHull& seed,
                                       feature->face_offset - feature->uncertainty <= result.upper_bound;
         if (result.upper_bound - result.lower_bound <= requested && local_gap <= requested &&
             2.0 * result.uncertainty <= requested && local_compatible) {
+            result.normal_separation_upper_bound = upper;
             result.feature = *feature;
             const SeedFace& face = workspace.faces[feature->face_index];
             for (int i = 0; i < 3; ++i) {

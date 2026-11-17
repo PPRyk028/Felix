@@ -3,10 +3,10 @@
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
 `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
 dynamics, convex support mapping, 3D GJK distance queries, and internal EPA seed
-construction and polytope expansion, with no dependencies. Math, dynamics, and
-support mapping are header-only; GJK and EPA have compiled numerical implementations.
-The public penetration API, final contact witnesses, contact response, constraint
-solvers, and soft-body simulation are outside the current scope.
+construction, polytope expansion, and public penetration queries with approximate
+witnesses, with no dependencies. Math, dynamics, and support mapping are header-only;
+GJK and EPA have compiled numerical implementations. Contact manifolds, collision
+response, constraint solvers, and soft-body simulation are outside the current scope.
 
 ## Build and test
 
@@ -27,10 +27,11 @@ The math APIs are in `physics::math`; include the relevant `physics/math/*.h` he
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
 `physics/dynamics/`. Link `physics_geometry` for convex support APIs in
 `physics::geometry` under `physics/geometry/`, including the compiled GJK library.
-All six test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
-`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`) check failures without `assert` and build with
-warnings treated as errors, as does the compiled geometry library. The seed test
-and expansion tests have a private include path to `src/` for internal EPA headers.
+All eight test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
+`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`, `epa_witness_tests`, `epa_tests`)
+check failures without `assert` and build with warnings treated as errors, as does
+the compiled geometry library. Seed, expansion, and witness tests have a private
+include path to `src/`; the public EPA tests use only public include paths.
 
 ## Mathematical conventions
 
@@ -305,8 +306,9 @@ rigid invariance, witness swapping, near-touching/overlap, and failure semantics
 ## Internal EPA seed construction (Step 3.3A)
 
 `src/geometry/epa_seed.h` and `.cpp` implement only a verified starting hull.
-There is no public EPA header, penetration-depth query, contact normal, or contact
-point computation. All vertices, witnesses, and face geometry remain A-local.
+This module computes neither penetration depth nor contact witnesses; the public
+query composes it with expansion and reconstruction below. All vertices,
+witnesses, and face geometry remain A-local.
 `build_epa_seed(a, b, b_to_a, gjk, limits)` requires the GJK result and its support
 vertices to come from exactly that shape pair and relative transform. Witness
 provenance is a caller contract; finiteness and `w = a - b` are checked.
@@ -404,7 +406,8 @@ available undefined-behavior sanitizer as an additional verification step.
 
 `src/geometry/epa_expand.h` and `.cpp` implement
 `GJKResult -> SeedHull -> EPAWorkspace -> expand_epa`. These are internal APIs;
-there is no public penetration query or final contact interpolation. The seed,
+they perform no final contact interpolation. The public wrapper is described
+below. The seed,
 shape pair, and precomputed B-to-A transform must have identical provenance.
 All geometry and complete `SupportPoint` witnesses remain A-local for `C = A - B`.
 Unit rotations and value-holding shape variants are caller contracts; finite
@@ -476,8 +479,11 @@ face index, outward unit normal, physical plane offset, actual Minkowski closest
 point, three face-order barycentric weights, lower estimate, and uncertainty.
 The three corresponding complete `SupportPoint` records are also copied into
 the result. Together with the caller's transform, these are the exact internal
-inputs for Step 3.3C witness reconstruction; no final `point_a`/`point_b` contacts
-are interpolated here. There is no whole-workspace result copy.
+inputs for Step 3.3C witness reconstruction; this expansion module does not
+interpolate `point_a`/`point_b`. It also retains the final same-normal padded
+support distance as `normal_separation_upper_bound` on convergence, without a new
+support query or replacing the historical upper estimate. There is no
+whole-workspace result copy.
 
 Failures distinguish `InvalidOptions`, `InvalidSeed`, `CapacityExceeded`,
 `NoConvergence` (budget, stalling, or unresolvable precision), and
@@ -519,3 +525,127 @@ cases explain the practical 512/1024 defaults without relaxing requested accurac
 For a sphere, the necessary relative inradius error bound `2/V` follows from
 covering its surface by vertex caps; it is a lower limit, not a prediction of the
 algorithm's actual error or success.
+
+## Public EPA penetration query (Step 3.3C)
+
+Include `physics/geometry/epa.h` and link `physics_geometry`. No internal header,
+rigid-body state, world object, or solver is needed:
+
+```cpp
+#include "physics/geometry/epa.h"
+
+physics::geometry::ConvexShape a = physics::geometry::Sphere{1.0};
+physics::geometry::ConvexShape b = physics::geometry::Sphere{0.8};
+physics::math::Transform b_to_a{{0.6, 0.2, -0.1}, {}};
+auto result = physics::geometry::epa_penetration(a, b, b_to_a);
+if (result.geometry) {
+    const auto& g = *result.geometry;
+    // g.normal points in the positive direction to move B away from A.
+    // All vectors, including both approximate witnesses, are A-local.
+}
+```
+
+The pipeline validates options, calls GJK, builds a strict enclosing seed, expands
+it, then reconstructs and validates witnesses. GJK `WithinTolerance` alone never
+establishes penetration. Only a fully validated result has status `Penetrating`
+and optional `PenetrationGeometry`; every other result has no geometry. For
+separated distance and closest points, call the existing `gjk_distance` API.
+
+`PenetrationOptions` embeds the existing public `GJKOptions` and translates plain
+seed limits and EPA tolerances/budgets/capacities internally. Defaults remain
+64 seed queries, 32 seed vertices, 64 seed faces, zero absolute depth tolerance,
+1% relative depth tolerance, and 1024 EPA queries with 512/1024 vertex/face storage.
+Seed limits are nonnegative and bounded by the fixed seed capacities. Limits
+below four may produce seed `CapacityExceeded`; EPA allocated capacities must be
+at least four and permit the constructor's index arithmetic. Zero query budgets
+are valid exhaustion requests; negative budgets and nonfinite/negative tolerances
+are invalid options. Validate all options even if GJK would subsequently separate.
+
+The unit relative rotation and value-holding shape variant remain caller
+contracts. Nonfinite transforms are handled by GJK as numerical failure. EPA
+storage is allocated only after seed success and before numerical expansion;
+separated queries allocate no workspace. Reconstruction uses only fixed-size
+records and adds neither support queries nor heap allocations. Allocation
+exceptions at workspace setup propagate; they are not geometric classifications.
+
+`PenetrationStage` identifies `Input`, `GJK`, `Seed`, `Expansion`, or
+`Reconstruction`. Status meanings are:
+
+| Status | Meaning |
+| --- | --- |
+| `Penetrating` | Strict overlap and a converged, validated depth/witness contract, at Reconstruction. |
+| `Separated` | GJK certified positive separation. |
+| `NoEnclosingSeed` | Seed could not certify strict enclosure; not separation or contact classification. |
+| `NoConvergence` | The identified stage exhausted its query budget, stalled, or could not resolve requested precision. |
+| `CapacityExceeded` | Seed or expansion storage limit was reached. |
+| `NumericalFailure` | Unreliable/unrepresentable arithmetic, or reconstruction inconsistency. |
+| `InvalidOptions` | Public options rejected at Input. |
+| `InvalidSeed` | Expansion rejected its supplied seed. |
+| `InvalidStageContract` | An ineligible handoff, missing successful seed, or invalid translated expansion options. |
+
+The last two statuses distinguish internal contract violations; the ordinary
+public pipeline should not generate them from its trusted stage outputs. No
+failed query carries a fallback normal, depth, or approximate contact geometry.
+
+For the final triangle, reconstruction uses the unchanged barycentrics:
+`point_a = sum(lambda_i*a_i)`, `point_b = sum(lambda_i*b_i)`, and
+`w = sum(lambda_i*w_i)`. Coordinates are divided by their maximum component scale
+before weighted sums and then rescaled. It checks finite consistent support
+records, finite weights, unit weight sum and normal, positive face offset, and
+agreement between witness subtraction, reconstructed Minkowski point, selected
+closest point, and offset times normal. The dimensionless arithmetic allowance
+is `32*double_epsilon` for these short sums and norm/rescaling operations. Tiny
+negative weights within that allowance are retained, never clamped. Geometric
+comparisons use the expansion's existing physical uncertainty plus this scaled
+arithmetic allowance. Unrepresentable allowances and inconsistent results fail.
+
+Witnesses are approximate convex combinations, not guaranteed exact surface
+contacts on smooth shapes. They can lie slightly inside each shape. No surface
+projection or manifold generation is performed. The normal is the outward normal
+of `A - B`: **move B in its positive direction to separate B from A**.
+World normal is `rotate(world_from_a.rotation, g.normal)`.
+
+The four depth quantities have separate contracts:
+
+| Field | Meaning |
+| --- | --- |
+| `estimated_depth` | Positive final face offset, paired with normal/witnesses; never the global interval midpoint. |
+| `minimum_depth_lower_bound` | Strongest retained padded lower estimate of minimum translation depth. |
+| `minimum_depth_upper_bound` | Best retained padded upper estimate across all queried directions. |
+| `normal_separation_upper_bound` | Final padded support-plane distance along the returned normal; may exceed the historical upper bound. |
+
+`uncertainty` reports the EPA allowance plus `32*epsilon*reconstruction_scale` in
+physical length units. Witness difference agrees with `estimated_depth*normal`
+within that allowance. Interval compatibility also uses uncertainty; the nominal
+estimate is never clamped into historical bounds. Public output uncertainty does
+not change the expansion's requested accuracy or convergence tests. Moving B
+slightly farther than the directional bound, with numerical margin, provides a
+separating plane under the same conservative double-precision model. Moving it
+by the historical minimum-depth upper bound need not suffice in this normal.
+These estimates do not provide a formal interval-arithmetic guarantee.
+
+A reproducible box/capsule regression (box half extents `1.2,0.8,0.6`, capsule
+radius `0.7`, half length `1.0`; transform fixed in the tests) converges in the
+same 11 expansion queries as Step 3.3B. Its historical upper bound is about
+`1.213768795`, whereas its final directional bound is about `1.214655151`.
+The latter is retained directly from the final query; no extra support record or
+query is needed. Independent projection formulas and OBB SAT confirm separation
+after positive displacement beyond the directional bound with margin.
+
+Tests cover controlled reconstruction features and malformed results, analytical
+sphere/sphere, sphere/box and capsule cases, independent 15-axis box SAT including
+containment and cross-edge minima, and 72 fixed-seed randomized overlaps across
+all nine ordered shape pairs with independent references. They also verify shape
+swapping for unique normals, common rigid-transform invariance, deterministic
+outputs, scales `1e-100` through `1e100`, explicit stage failures, exact/near
+contact without false success, and allocation-free reconstruction/separated paths.
+The public test target needs no private include path; an external CMake client
+can link only `physics_geometry` and use the public header.
+
+The existing core's numerical and capacity limitations remain. In particular,
+exact equal-sphere contact can exhaust seed candidate capacity; touching boxes
+can return `NoEnclosingSeed`, and sphere/box contact can remain unresolved in
+GJK. None is converted into a completed contact classification. Extremely shallow
+overlap, large component ratios, cancellation, and accuracy below roundoff can
+fail conservatively. Symmetric overlaps have nonunique normals and witnesses.
+This stage adds no manifolds, response, or solver and does not create `v0.3.0`.
