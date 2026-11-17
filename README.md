@@ -33,6 +33,39 @@ check failures without `assert` and build with warnings treated as errors, as do
 the compiled geometry library. Seed, expansion, and witness tests have a private
 include path to `src/`; the public EPA tests use only public include paths.
 
+## Optional OpenGL viewer
+
+On Windows, use a C++20/C toolchain and CMake 3.20+:
+
+```powershell
+cmake -S . -B build-viewer -DBURO_BUILD_VIEWER=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-viewer --config Release --target buro_viewer
+.\build-viewer\viewer\Release\buro_viewer.exe
+```
+
+The last path is for Visual Studio's multi-configuration generator; with Ninja
+or MinGW Makefiles, run `.\build-viewer\viewer\buro_viewer.exe`. As with the
+physics tests, MinGW runtime DLLs must be on `PATH`, or configure static runtime
+linking with `-DCMAKE_EXE_LINKER_FLAGS=-static`. An OpenGL 3.3-capable graphics
+driver is required. The 800 × 600 **Buro Viewer** window draws an orange triangle
+on a dark background, resizes its framebuffer viewport, and exits with Escape
+or the window's close button.
+
+GLFW 3.5.1 creates the window/context and handles input/events. It is fetched
+from the official source archive with a pinned SHA-256; the first enabled
+configure requires network access. Vendored GLAD2 2.0.8 code loads OpenGL 3.3
+Core function pointers through GLFW; building needs no Python or generator.
+OpenGL executes the rendering commands: CPU vertices are uploaded to a VBO;
+the VAO records attribute 0's three-float layout. The vertex shader writes clip
+coordinates, the fragment shader supplies a constant color, and the linked
+program draws three vertices with `GL_TRIANGLES`. Each frame clears the back
+buffer, draws, then swaps buffers for display.
+
+The viewer links only GLFW and GLAD, keeping graphics dependencies out of the
+physics libraries. `BURO_BUILD_VIEWER` defaults to `OFF`: physics-only builds
+fetch no graphics dependencies and retain the existing eight CTest suites. The
+interactive viewer is not registered as a CTest test.
+
 ## Mathematical conventions
 
 - Right-handed coordinates, Y-up, column vectors, radians, and `double` precision.
