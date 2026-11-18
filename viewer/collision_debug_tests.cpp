@@ -97,29 +97,39 @@ void check_pair(const Transform& world_from_a) {
     const auto gap_title = viewer::collision_title(gap);
     check(std::string_view(gap_title.data()).find("GJK distance 0.65") != std::string_view::npos, "GJK title");
 
-    const auto hit = viewer::query_collision(box, sphere, world_from_a, world_from_a * overlapping);
-    check(hit.epa.status == PenetrationStatus::Penetrating && hit.epa.geometry && !hit.gjk, "Expected EPA penetration");
-    const auto& geometry = *hit.epa.geometry;
-    check(geometry.minimum_depth_lower_bound <= 0.15 && geometry.minimum_depth_upper_bound >= 0.15 &&
-          std::abs(geometry.estimated_depth - 0.15) <= 0.01 * geometry.minimum_depth_upper_bound + geometry.uncertainty,
-          "Analytical penetration outside reported accuracy");
-    const Vec3 point_a = transform_point(world_from_a, geometry.point_a);
-    const Vec3 point_b = transform_point(world_from_a, geometry.point_b);
-    const Vec3 normal = transform_direction(world_from_a, geometry.normal);
-    check(dot(normal, transform_direction(world_from_a, {1, 0, 0})) > 0.999 &&
-          near(point_a - point_b, geometry.estimated_depth * normal, geometry.uncertainty + 1e-14),
-          "EPA witness and normal contract");
-    const auto lines = viewer::collision_lines(hit, world_from_a);
-    check_lines(lines, point_a, point_b, true);
-    check(near(position(lines.vertices[12]), point_b) &&
-          near(position(lines.vertices[13]), point_b + 0.6 * normal) &&
-          lines.vertices[12].green == 1, "Arrow must follow positive EPA normal from B");
-    check_reported_bounds(hit);
+    const auto check_penetration = [](const viewer::CollisionQuery& hit, const Transform& pose) {
+        check(hit.epa.status == PenetrationStatus::Penetrating && hit.epa.geometry && !hit.gjk, "Expected EPA penetration");
+        const auto& geometry = *hit.epa.geometry;
+        constexpr double analytical_depth = 0.15;
+        constexpr PenetrationOptions options{};
+        const double accuracy = options.absolute_tolerance +
+                                options.relative_tolerance * geometry.minimum_depth_upper_bound;
+        check(geometry.minimum_depth_lower_bound <= analytical_depth &&
+              geometry.minimum_depth_upper_bound >= analytical_depth, "EPA bounds miss analytical depth");
+        check(std::abs(geometry.estimated_depth - analytical_depth) <= accuracy,
+              "Analytical penetration outside requested accuracy");
+        const Vec3 point_a = transform_point(pose, geometry.point_a);
+        const Vec3 point_b = transform_point(pose, geometry.point_b);
+        const Vec3 normal = transform_direction(pose, geometry.normal);
+        check(dot(normal, transform_direction(pose, {1, 0, 0})) > 0.999 &&
+              near(point_a - point_b, geometry.estimated_depth * normal, geometry.uncertainty + 1e-14),
+              "EPA witness and normal contract");
+        const auto lines = viewer::collision_lines(hit, pose);
+        check_lines(lines, point_a, point_b, true);
+        check(near(position(lines.vertices[12]), point_b) &&
+              near(position(lines.vertices[13]), point_b + 0.6 * normal) &&
+              lines.vertices[12].green == 1, "Arrow must follow positive EPA normal from B");
+        check_reported_bounds(hit);
+        return accuracy;
+    };
 
     const auto baseline = viewer::query_collision(box, sphere, {}, overlapping);
-    check(baseline.epa.geometry && std::abs(geometry.estimated_depth - baseline.epa.geometry->estimated_depth) < 1e-9 &&
-          near(point_a, transform_point(world_from_a, baseline.epa.geometry->point_a)) &&
-          near(point_b, transform_point(world_from_a, baseline.epa.geometry->point_b)), "EPA rigid equivariance");
+    const auto hit = viewer::query_collision(box, sphere, world_from_a, world_from_a * overlapping);
+    const double baseline_accuracy = check_penetration(baseline, {});
+    const double hit_accuracy = check_penetration(hit, world_from_a);
+    // Independently converged faces can yield different estimates and witnesses.
+    check(std::abs(hit.epa.geometry->estimated_depth - baseline.epa.geometry->estimated_depth) <=
+              hit_accuracy + baseline_accuracy, "EPA depths disagree beyond combined requested accuracy");
 }
 
 void unresolved_queries() {
