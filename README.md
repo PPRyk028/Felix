@@ -2,10 +2,10 @@
 
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
 `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
-dynamics, convex support mapping, 3D GJK distance queries, and internal EPA seed
-construction, polytope expansion, and public penetration queries with approximate
-witnesses, with no dependencies. Math, dynamics, and support mapping are header-only;
-GJK and EPA have compiled numerical implementations. Contact manifolds, collision
+dynamics, convex support mapping, 3D GJK distance queries, EPA penetration with
+approximate witnesses, and analytical contact candidates, with no dependencies.
+Math, dynamics, and support mapping are header-only; GJK, EPA, and contact
+generation have compiled implementations. Contact manifolds, collision
 response, constraint solvers, and soft-body simulation are outside the current scope.
 
 ## Build and test
@@ -26,9 +26,9 @@ Link the `physics_math` interface target to use the headers and C++20 requiremen
 The math APIs are in `physics::math`; include the relevant `physics/math/*.h` header.
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
 `physics/dynamics/`. Link `physics_geometry` for convex support APIs in
-`physics::geometry` under `physics/geometry/`, including the compiled GJK library.
-All eight test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
-`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`, `epa_witness_tests`, `epa_tests`)
+`physics::geometry` under `physics/geometry/`, including GJK, EPA, and contacts.
+All nine core test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
+`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`, `epa_witness_tests`, `epa_tests`, `contact_tests`)
 check failures without `assert` and build with warnings treated as errors, as does
 the compiled geometry library. Seed, expansion, and witness tests have a private
 include path to `src/`; the public EPA tests use only public include paths.
@@ -764,3 +764,33 @@ GJK. None is converted into a completed contact classification. Extremely shallo
 overlap, large component ratios, cancellation, and accuracy below roundoff can
 fail conservatively. Symmetric overlaps have nonunique normals and witnesses.
 This stage adds no manifolds, response, or solver.
+
+## Analytical contact geometry (Step 4.1)
+
+`physics/geometry/contact.h` provides `generate_contact(a, b, b_to_a, contact_distance)`
+through `physics_geometry`. It returns a single contact candidate for Sphere–Sphere,
+Box–Sphere, or Sphere–Box. Other pairs return `UnsupportedPair`; no GJK or EPA
+fallback is used. EPA's approximate witnesses can be inside smooth shapes, so
+they do not automatically serve as exact surface anchors.
+
+Each anchor is stored in its own shape's local frame, so it can be mapped using
+that shape's pose without storing a duplicate world point. The normal is unit
+and A-local; it points in the direction to move B to increase separation.
+With `pB = transform_point(b_to_a, local_point_b)`, signed separation is
+`dot(pB - local_point_a, normal_a)` up to floating-point roundoff. It distinguishes
+positive gaps, touching, and negative overlap. The finite, nonnegative contact
+distance defaults to zero; a larger value admits candidates with positive gaps
+up to that distance. It does not loosen any numerical check. Only `Generated`
+contains geometry; out-of-range gaps, unsupported pairs, invalid options, and
+numerical failures have distinct statuses.
+
+Sphere–Sphere uses the center direction, with A-local +X for coincident centers.
+Box–Sphere clamps the sphere center to the box to find the exterior anchor.
+When the center is inside or on the box, it selects a nearest exit face instead:
+the required displacement is the distance to that face plus the sphere radius.
+Ties prefer box-local X, then Y, then Z, and the positive face for a zero center
+coordinate. Sphere–Box uses the same calculation in box space, swaps the local
+anchors, and rotates and reverses the normal into sphere space.
+
+This query depends only on shapes and a relative pose. It does not build a
+contact manifold, mutate a rigid body, or implement collision response or a solver.
