@@ -77,7 +77,7 @@ RigidBody body(MassProperties mass, Vec3 position = {}) {
 ContactGeometry geometry(const ConvexShape& shape_a, const ConvexShape& shape_b,
                          const RigidBody& a, const RigidBody& b, double distance = 0.0) {
     const Transform world_a{a.position, a.orientation}, world_b{b.position, b.orientation};
-    const auto result = generate_contact(shape_a, shape_b, inverse(world_a) * world_b, distance);
+    const auto result = generate_contact(shape_a, shape_b, relative_transform(world_a, world_b), distance);
     check(result.status == ContactStatus::Generated, "Contact fixture must generate geometry");
     return require(result.contact);
 }
@@ -251,6 +251,56 @@ void frame_and_order() {
           "Kinetic energy change is frame invariant");
 }
 
+void translated_sphere_contacts() {
+    const Sphere sphere{1.0};
+    const auto mass = require(MassProperties::sphere(1.0, 1.0));
+    const Vec3 displacement{1.5, 0.2, 0.1};
+    const auto check_fresh = [&](Vec3 origin, Quat rotation_a, Quat rotation_b) {
+        auto a = body(mass, origin);
+        auto b = body(mass, origin + rotate(rotation_a, displacement));
+        a.orientation = rotation_a;
+        b.orientation = rotation_b;
+        // Use the actual stored world displacement, including its input rounding.
+        const Vec3 center_difference = b.position - a.position;
+        const Vec3 normal = require(normalized(center_difference));
+        b.linear_velocity = -3.0 * normal;
+        const auto contact = geometry(sphere, sphere, a, b);
+        check(near(contact.point.separation, length(center_difference) - 2.0), "Fresh analytical separation");
+        check(near(rotate(a.orientation, contact.point.local_point_a), normal) &&
+              near(rotate(b.orientation, contact.point.local_point_b), -normal), "Both sphere surface anchors");
+        check(near(applied(a, b, contact), 1.5) &&
+              near(a.linear_velocity, -1.5 * normal) && near(b.linear_velocity, -1.5 * normal) &&
+              near(a.angular_velocity, {}) && near(b.angular_velocity, {}), "Fresh contact gives head-on response");
+    };
+    const Quat rotation_a = require(from_axis_angle({2, -3, 5}, 0.702));
+    const Quat rotation_b = require(from_axis_angle({-1, 7, 3}, 0.61));
+    for (double offset : {0.0, 20.0, 100.0, 1000.0, 1e6, 1e9}) {
+        check_fresh({offset, -7.0 * offset / 10.0, 11.0 * offset / 10.0}, rotation_a, rotation_b);
+    }
+
+    std::mt19937 random{0x4918u};
+    std::uniform_real_distribution<double> sample{-1.0, 1.0};
+    std::uniform_real_distribution<double> exponent{0.0, 9.0};
+    for (int index = 0; index < 24; ++index) {
+        const double scale = std::pow(10.0, exponent(random));
+        const Vec3 origin = scale * Vec3{sample(random), sample(random), sample(random)};
+        check_fresh(origin, require(from_axis_angle({1, sample(random), 2}, sample(random))),
+                    require(from_axis_angle({sample(random), -2, 1}, sample(random))));
+    }
+
+    for (Vec3 origin : {Vec3{}, Vec3{1e9, -0.7e9, 1.1e9}}) {
+        auto a = body(mass, origin), b = body(mass, origin + rotate(rotation_a, displacement));
+        a.orientation = rotation_a;
+        b.orientation = rotation_b;
+        const auto contact = geometry(sphere, sphere, a, b);
+        const Vec3 normal = rotate(a.orientation, contact.normal_a);
+        b.linear_velocity = -3.0 * normal;
+        b.position = b.position + 0.0625 * normal;
+        check(length(b.position - a.position) < 2.0, "Stale fixture is still overlapping");
+        unchanged(a, b, contact, NormalImpulseStatus::InvalidInput);
+    }
+}
+
 void randomized() {
     std::mt19937 random{0x21b48u};
     std::uniform_real_distribution<double> sample{-0.5, 0.5};
@@ -372,6 +422,7 @@ int main() {
     analytical_cases();
     gating_and_rotation();
     frame_and_order();
+    translated_sphere_contacts();
     randomized();
     failures();
     std::cout << checks << " normal impulse checks passed\n";

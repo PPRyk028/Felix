@@ -243,6 +243,34 @@ void test_transform() {
     }
 }
 
+void test_relative_transform() {
+    const double quarter_turn = std::numbers::pi_v<double> / 2.0;
+    const Vec3 point{2, 3, -1};
+    const Transform identity = Transform::identity();
+    const Transform a{{3, -2, 5}, rotation({0, 1, 0}, quarter_turn)};
+    const Transform b{{-1, 4, 2}, rotation({1, 0, 0}, quarter_turn)};
+    check(near(transform_point(relative_transform(identity, identity), point), point), "Relative identity");
+    check(near(transform_point(relative_transform({a.translation, {}}, {b.translation, {}}), point),
+               {-2, 9, -4}), "Relative pure translations");
+    check(near(transform_point(relative_transform({{}, a.rotation}, {{}, b.rotation}), point),
+               {-3, 1, 2}), "Relative pure rotations apply B first, then inverse A");
+
+    const Transform b_to_a = relative_transform(a, b);
+    check(near(b_to_a.translation, {3, 6, -4}) &&
+          near(transform_point(b_to_a, point), {0, 7, -2}), "Analytical relative translation and point");
+    const Transform composed = inverse(a) * b;
+    check(near(b_to_a.translation, composed.translation) &&
+          near(to_mat3(b_to_a.rotation), to_mat3(composed.rotation)), "Ordinary-scale inverse composition agrees");
+    check(near(transform_point(relative_transform(b, a), transform_point(b_to_a, point)), point),
+          "Swapped relative transforms undo each other");
+
+    const Vec3 shift{1e12, -2e12, 3e12};
+    const auto distant = relative_transform({shift + a.translation, a.rotation},
+                                            {shift + b.translation, b.rotation});
+    check(near(distant.translation, {3, 6, -4}) &&
+          near(transform_point(distant, point), {0, 7, -2}), "Large common translation preserves relative geometry");
+}
+
 } // namespace
 
 int main() {
@@ -250,6 +278,7 @@ int main() {
     test_mat3();
     test_quat();
     test_transform();
+    test_relative_transform();
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

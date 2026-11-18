@@ -34,4 +34,13 @@ constexpr Transform operator*(const Transform& a, const Transform& b) {
             a.rotation * b.rotation};
 }
 
+// Maps B-local points into A-local space. Subtract world positions before
+// rotating to avoid cancellation between large rotated translations.
+// Both rotations must have unit norm; there is no renormalization.
+constexpr Transform relative_transform(const Transform& world_from_a, const Transform& world_from_b) {
+    const Quat inverse_a = conjugate(world_from_a.rotation);
+    return {rotate(inverse_a, world_from_b.translation - world_from_a.translation),
+            inverse_a * world_from_b.rotation};
+}
+
 } // namespace physics::math

@@ -298,7 +298,7 @@ before normalization, handling subnormal directions and directions whose norms
 would overflow. Box sign selection uses the original components directly.
 
 `support_minkowski(a, b, b_to_a, direction_a)` queries the Minkowski difference
-in **A-local coordinates**. Compute `b_to_a = inverse(world_from_a) * world_from_b`
+in **A-local coordinates**. Compute `b_to_a = relative_transform(world_from_a, world_from_b)`
 once outside a repeated query loop. The function queries A along `direction_a`,
 rotates the opposite direction into B-local coordinates using the conjugate of
 the relative rotation, queries B, and transforms B's witness into A-local space.
@@ -797,6 +797,19 @@ anchors, and rotates and reverses the normal into sphere space.
 This query depends only on shapes and a relative pose. It does not build a
 contact manifold, mutate a rigid body, or implement collision response or a solver.
 
+When starting from two world poses, compute the relative pose before generating
+contact geometry:
+
+```cpp
+const auto b_to_a = physics::math::relative_transform(world_from_a, world_from_b);
+const auto contact = physics::geometry::generate_contact(a, b, b_to_a);
+```
+
+This subtracts the world positions before rotating their difference into A-local
+space. Compared with computing `inverse(world_from_a) * world_from_b` separately,
+it avoids cancellation between large rotated translations. It cannot recover
+precision already lost when the world positions were stored as doubles.
+
 ## Single-contact normal impulse (Step 4.2)
 
 Link `physics_response` and include `physics/response/normal_impulse.h`.
@@ -806,8 +819,9 @@ body poses. The normal is A-local and points in the direction to push B.
 Each anchor is local to its own body, with the shape origin at its center of mass.
 The function rotates these vectors into world space and reconstructs signed
 separation using the difference between the body positions. The consistency
-check detects a stale gap beyond roundoff; it cannot verify that the anchors
-still identify the intended surface features.
+check detects a stale gap beyond roundoff without scaling the tolerance by the
+distance from the world origin. It cannot verify that the anchors still identify
+the intended surface features: tangential movement can leave the gap unchanged.
 
 For a closing contact with no positive gap, the impulse magnitude is
 `-vn / kn`, where `vn` is B's contact-point normal velocity relative to A.

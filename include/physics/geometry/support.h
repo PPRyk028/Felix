@@ -64,7 +64,7 @@ struct SupportPoint {
     math::Vec3 w;
 };
 
-// b_to_a = inverse(world_from_a) * world_from_b, computed once by caller.
+// b_to_a = relative_transform(world_from_a, world_from_b), computed once by caller.
 // Its rotation must have unit norm. direction_a is finite and A-local.
 // Transformed witnesses and their subtraction require representable arithmetic.
 inline SupportPoint support_minkowski(const ConvexShape& a, const ConvexShape& b,
