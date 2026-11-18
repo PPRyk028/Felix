@@ -88,21 +88,45 @@ GLuint compile_shader(GLenum type, const char* source) {
 
 GLuint create_program() {
     constexpr const char* vertex_source = R"glsl(#version 330 core
-layout (location = 0) in vec3 position;
+layout (location = 0) in vec3 a_position;
+layout (location = 1) in vec3 a_normal;
 uniform mat4 u_model;
 uniform mat4 u_view;
 uniform mat4 u_projection;
-out vec3 local_color;
+out vec3 world_position;
+out vec3 world_normal;
 void main() {
-    gl_Position = u_projection * u_view * u_model * vec4(position, 1.0);
-    local_color = position + vec3(0.5);
+    vec4 world_point = u_model * vec4(a_position, 1.0);
+    world_position = world_point.xyz;
+    world_normal = mat3(u_model) * a_normal;
+    gl_Position = u_projection * u_view * world_point;
 }
 )glsl";
     constexpr const char* fragment_source = R"glsl(#version 330 core
 out vec4 fragment_color;
-in vec3 local_color;
+in vec3 world_position;
+in vec3 world_normal;
+uniform vec3 u_light_position;
+uniform vec3 u_view_position;
 void main() {
-    fragment_color = vec4(local_color, 1.0);
+    const vec3 albedo = vec3(0.42, 0.58, 0.70);
+    const float ambient = 0.15;
+    const float shininess = 32.0;
+    const float specular_strength = 0.4;
+    vec3 normal = normalize(world_normal);
+    vec3 light_direction = normalize(u_light_position - world_position);
+    float diffuse = max(dot(normal, light_direction), 0.0);
+    float specular = 0.0;
+    if (diffuse > 0.0) {
+        vec3 view_direction = normalize(u_view_position - world_position);
+        vec3 half_sum = light_direction + view_direction;
+        float half_length_squared = dot(half_sum, half_sum);
+        if (half_length_squared > 0.0) {
+            vec3 half_direction = half_sum * inversesqrt(half_length_squared);
+            specular = pow(max(dot(normal, half_direction), 0.0), shininess);
+        }
+    }
+    fragment_color = vec4(albedo * (ambient + diffuse) + vec3(specular_strength * specular), 1.0);
 }
 )glsl";
 
@@ -189,8 +213,11 @@ int main() {
     const GLint model_location = glGetUniformLocation(program, "u_model");
     const GLint view_location = glGetUniformLocation(program, "u_view");
     const GLint projection_location = glGetUniformLocation(program, "u_projection");
-    if (model_location < 0 || view_location < 0 || projection_location < 0) {
-        std::cerr << "The linked shader program is missing a required MVP uniform.\n";
+    const GLint light_position_location = glGetUniformLocation(program, "u_light_position");
+    const GLint view_position_location = glGetUniformLocation(program, "u_view_position");
+    if (model_location < 0 || view_location < 0 || projection_location < 0 ||
+        light_position_location < 0 || view_position_location < 0) {
+        std::cerr << "The linked shader program is missing a required uniform.\n";
         glDeleteProgram(program);
         glfwDestroyWindow(window);
         glfwTerminate();
@@ -199,23 +226,47 @@ int main() {
     // Six outward-CCW faces, two triangles each, unit side length. No indices.
     constexpr float vertices[] = {
         // +Z
-        -0.5f, -0.5f,  0.5f,   0.5f, -0.5f,  0.5f,   0.5f,  0.5f,  0.5f,
-        -0.5f, -0.5f,  0.5f,   0.5f,  0.5f,  0.5f,  -0.5f,  0.5f,  0.5f,
+        -0.5f, -0.5f,  0.5f,   0,  0,  1,
+         0.5f, -0.5f,  0.5f,   0,  0,  1,
+         0.5f,  0.5f,  0.5f,   0,  0,  1,
+        -0.5f, -0.5f,  0.5f,   0,  0,  1,
+         0.5f,  0.5f,  0.5f,   0,  0,  1,
+        -0.5f,  0.5f,  0.5f,   0,  0,  1,
         // -Z
-         0.5f, -0.5f, -0.5f,  -0.5f, -0.5f, -0.5f,  -0.5f,  0.5f, -0.5f,
-         0.5f, -0.5f, -0.5f,  -0.5f,  0.5f, -0.5f,   0.5f,  0.5f, -0.5f,
+         0.5f, -0.5f, -0.5f,   0,  0, -1,
+        -0.5f, -0.5f, -0.5f,   0,  0, -1,
+        -0.5f,  0.5f, -0.5f,   0,  0, -1,
+         0.5f, -0.5f, -0.5f,   0,  0, -1,
+        -0.5f,  0.5f, -0.5f,   0,  0, -1,
+         0.5f,  0.5f, -0.5f,   0,  0, -1,
         // +X
-         0.5f, -0.5f,  0.5f,   0.5f, -0.5f, -0.5f,   0.5f,  0.5f, -0.5f,
-         0.5f, -0.5f,  0.5f,   0.5f,  0.5f, -0.5f,   0.5f,  0.5f,  0.5f,
+         0.5f, -0.5f,  0.5f,   1,  0,  0,
+         0.5f, -0.5f, -0.5f,   1,  0,  0,
+         0.5f,  0.5f, -0.5f,   1,  0,  0,
+         0.5f, -0.5f,  0.5f,   1,  0,  0,
+         0.5f,  0.5f, -0.5f,   1,  0,  0,
+         0.5f,  0.5f,  0.5f,   1,  0,  0,
         // -X
-        -0.5f, -0.5f, -0.5f,  -0.5f, -0.5f,  0.5f,  -0.5f,  0.5f,  0.5f,
-        -0.5f, -0.5f, -0.5f,  -0.5f,  0.5f,  0.5f,  -0.5f,  0.5f, -0.5f,
+        -0.5f, -0.5f, -0.5f,  -1,  0,  0,
+        -0.5f, -0.5f,  0.5f,  -1,  0,  0,
+        -0.5f,  0.5f,  0.5f,  -1,  0,  0,
+        -0.5f, -0.5f, -0.5f,  -1,  0,  0,
+        -0.5f,  0.5f,  0.5f,  -1,  0,  0,
+        -0.5f,  0.5f, -0.5f,  -1,  0,  0,
         // +Y
-        -0.5f,  0.5f,  0.5f,   0.5f,  0.5f,  0.5f,   0.5f,  0.5f, -0.5f,
-        -0.5f,  0.5f,  0.5f,   0.5f,  0.5f, -0.5f,  -0.5f,  0.5f, -0.5f,
+        -0.5f,  0.5f,  0.5f,   0,  1,  0,
+         0.5f,  0.5f,  0.5f,   0,  1,  0,
+         0.5f,  0.5f, -0.5f,   0,  1,  0,
+        -0.5f,  0.5f,  0.5f,   0,  1,  0,
+         0.5f,  0.5f, -0.5f,   0,  1,  0,
+        -0.5f,  0.5f, -0.5f,   0,  1,  0,
         // -Y
-        -0.5f, -0.5f, -0.5f,   0.5f, -0.5f, -0.5f,   0.5f, -0.5f,  0.5f,
-        -0.5f, -0.5f, -0.5f,   0.5f, -0.5f,  0.5f,  -0.5f, -0.5f,  0.5f
+        -0.5f, -0.5f, -0.5f,   0, -1,  0,
+         0.5f, -0.5f, -0.5f,   0, -1,  0,
+         0.5f, -0.5f,  0.5f,   0, -1,  0,
+        -0.5f, -0.5f, -0.5f,   0, -1,  0,
+         0.5f, -0.5f,  0.5f,   0, -1,  0,
+        -0.5f, -0.5f,  0.5f,   0, -1,  0,
     };
     GLuint vao = 0, vbo = 0;
     glGenVertexArrays(1, &vao);
@@ -232,9 +283,13 @@ int main() {
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    constexpr GLsizei vertex_stride = 6 * sizeof(float);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, vertex_stride, nullptr);
     glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, vertex_stride, reinterpret_cast<const void*>(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
     glUseProgram(program);
+    glUniform3f(light_position_location, 2.5f, 3.5f, 4.0f);
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
     glEnable(GL_DEPTH_TEST);
 
@@ -282,6 +337,8 @@ int main() {
         glUniformMatrix4fv(model_location, 1, GL_FALSE, model_upload.data());
         glUniformMatrix4fv(view_location, 1, GL_FALSE, view_upload.data());
         glUniformMatrix4fv(projection_location, 1, GL_FALSE, projection_upload.data());
+        glUniform3f(view_position_location, static_cast<float>(eye.x), static_cast<float>(eye.y),
+                    static_cast<float>(eye.z));
         glDrawArrays(GL_TRIANGLES, 0, 36);
         glfwSwapBuffers(window);
     }

@@ -48,9 +48,9 @@ or MinGW Makefiles, run `.\build-viewer\viewer\buro_viewer.exe`. As with the
 physics tests, MinGW runtime DLLs must be on `PATH`, or configure static runtime
 linking with `-DCMAKE_EXE_LINKER_FLAGS=-static`. An OpenGL 3.3-capable graphics
 driver is required. The 800 × 600 **Buro Viewer** window displays one rotating,
-unit-side cube with local-position colors on a dark background. Left/Right orbit
-horizontally, Up/Down change elevation, W moves closer, S moves farther, and
-Escape or the window's close button exits. Camera movement uses elapsed frame
+unit-side cube with per-fragment Blinn–Phong lighting on a dark background.
+Left/Right orbit horizontally, Up/Down change elevation, W zooms in, and S zooms
+out. Escape or the window's close button exits. Camera movement uses elapsed frame
 time; elevation is limited to ±1.4 radians to avoid the world-up singularity and
 distance stays at least 1.2 units to keep the eye outside the cube. The camera
 initially looks at the origin from distance 4 and elevation 25 degrees.
@@ -59,11 +59,22 @@ GLFW 3.5.1 creates the window/context and handles input/events. It is fetched
 from the official source archive with a pinned SHA-256; the first enabled
 configure requires network access. Vendored GLAD2 2.0.8 code loads OpenGL 3.3
 Core function pointers through GLFW; building needs no Python or generator.
-OpenGL executes the rendering commands: 36 CPU vertices describe six outward-wound
-cube faces in one VBO; the VAO records attribute 0's three-float layout. The
-embedded vertex shader applies `Projection * View * Model * local_position`
-using three separate uniforms, and the fragment shader interpolates local-position
-colors. Model is a slow positive rotation about world +Y, View places the orbit
+The 36 vertices interleave local positions (attribute 0) and outward face normals
+(attribute 1) in one VBO. Vertices at the same corner carry different normals on
+different faces, keeping edges sharp. The vertex shader applies
+`Projection * View * Model * local_position` using three separate uniforms and
+passes world positions and normals to the fragment shader. A rigid Model matrix
+transforms normals with its rotation alone; a future general affine transform
+with nonuniform scale would require the inverse transpose of its linear part.
+
+The fragment shader normalizes the interpolated normal and combines an ambient
+approximation of indirect light, Lambert diffuse light from `max(N · L, 0)`, and
+a white Blinn–Phong highlight using the normalized half-vector between light and
+view directions. Direct specular applies only to light-facing surfaces. The light
+stays fixed at `(2.5, 3.5, 4.0)` in world space, while camera motion changes the
+view direction and can move the highlight.
+
+Model is a slow positive rotation about world +Y, View places the orbit
 camera looking down its local -Z axis, and Projection provides a 50-degree
 vertical perspective with near/far planes 0.1/100 and OpenGL NDC depth `[-1, 1]`.
 
