@@ -3,10 +3,11 @@
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
 `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
 dynamics, convex support mapping, 3D GJK distance queries, EPA penetration with
-approximate witnesses, and analytical contact candidates, with no dependencies.
+approximate witnesses, analytical contact candidates, and single-contact normal
+impulse response, with no dependencies.
 Math, dynamics, and support mapping are header-only; GJK, EPA, and contact
-generation have compiled implementations. Contact manifolds, collision
-response, constraint solvers, and soft-body simulation are outside the current scope.
+generation have compiled implementations. Contact manifolds, integrated collision
+simulation, constraint solvers, and soft-body simulation are outside the current scope.
 
 ## Build and test
 
@@ -27,8 +28,9 @@ The math APIs are in `physics::math`; include the relevant `physics/math/*.h` he
 Link `physics_dynamics` for the rigid-body APIs in `physics::dynamics` under
 `physics/dynamics/`. Link `physics_geometry` for convex support APIs in
 `physics::geometry` under `physics/geometry/`, including GJK, EPA, and contacts.
-All nine core test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
-`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`, `epa_witness_tests`, `epa_tests`, `contact_tests`)
+All ten core test executables (`math_tests`, `rigid_body_tests`, `support_tests`,
+`gjk_tests`, `epa_seed_tests`, `epa_expand_tests`, `epa_witness_tests`, `epa_tests`,
+`contact_tests`, `normal_impulse_tests`)
 check failures without `assert` and build with warnings treated as errors, as does
 the compiled geometry library. Seed, expansion, and witness tests have a private
 include path to `src/`; the public EPA tests use only public include paths.
@@ -794,3 +796,33 @@ anchors, and rotates and reverses the normal into sphere space.
 
 This query depends only on shapes and a relative pose. It does not build a
 contact manifold, mutate a rigid body, or implement collision response or a solver.
+
+## Single-contact normal impulse (Step 4.2)
+
+Link `physics_response` and include `physics/response/normal_impulse.h`.
+`apply_normal_contact_impulse(a, b, contact)` bridges Geometry and Dynamics
+without changing either library. Supply fresh contact geometry for the current
+body poses. The normal is A-local and points in the direction to push B.
+Each anchor is local to its own body, with the shape origin at its center of mass.
+The function rotates these vectors into world space and reconstructs signed
+separation using the difference between the body positions. The consistency
+check detects a stale gap beyond roundoff; it cannot verify that the anchors
+still identify the intended surface features.
+
+For a closing contact with no positive gap, the impulse magnitude is
+`-vn / kn`, where `vn` is B's contact-point normal velocity relative to A.
+Point velocities include `omega × r`, and inverse effective mass `kn` includes
+both inverse masses and the two rotational terms `(r × n) · I_inv (r × n)`.
+A receives the negative normal impulse and B the positive one. Static bodies
+contribute zero point velocity even if their stored velocities are nonzero.
+
+`Applied` reports a positive impulse and updates only dynamic linear and angular
+velocities, after validating both candidate updates. Other results report zero
+impulse and leave both bodies unchanged: `NoImpulse` for a positive current
+gap, nonclosing motion, or two static bodies; `InvalidInput` for a violated
+input contract; and `NumericalFailure` for unrepresentable calculations.
+Poses, mass properties, and accumulated forces and torques are never changed.
+
+This response is frictionless and non-restitutive. It does not correct
+penetration, handle speculative contacts, solve multiple contacts, provide
+stable stacking, or run an integrated collision simulation loop.
