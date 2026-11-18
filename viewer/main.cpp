@@ -1,6 +1,8 @@
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
 
+#include "mesh_geometry.h"
+#include "physics/geometry/shapes.h"
 #include "physics/math/mat3.h"
 #include "physics/math/quat.h"
 #include "physics/math/transform.h"
@@ -14,6 +16,7 @@
 #include <iostream>
 #include <numbers>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -223,56 +226,11 @@ int main() {
         glfwTerminate();
         return EXIT_FAILURE;
     }
-    // Six outward-CCW faces, two triangles each, unit side length. No indices.
-    constexpr float vertices[] = {
-        // +Z
-        -0.5f, -0.5f,  0.5f,   0,  0,  1,
-         0.5f, -0.5f,  0.5f,   0,  0,  1,
-         0.5f,  0.5f,  0.5f,   0,  0,  1,
-        -0.5f, -0.5f,  0.5f,   0,  0,  1,
-         0.5f,  0.5f,  0.5f,   0,  0,  1,
-        -0.5f,  0.5f,  0.5f,   0,  0,  1,
-        // -Z
-         0.5f, -0.5f, -0.5f,   0,  0, -1,
-        -0.5f, -0.5f, -0.5f,   0,  0, -1,
-        -0.5f,  0.5f, -0.5f,   0,  0, -1,
-         0.5f, -0.5f, -0.5f,   0,  0, -1,
-        -0.5f,  0.5f, -0.5f,   0,  0, -1,
-         0.5f,  0.5f, -0.5f,   0,  0, -1,
-        // +X
-         0.5f, -0.5f,  0.5f,   1,  0,  0,
-         0.5f, -0.5f, -0.5f,   1,  0,  0,
-         0.5f,  0.5f, -0.5f,   1,  0,  0,
-         0.5f, -0.5f,  0.5f,   1,  0,  0,
-         0.5f,  0.5f, -0.5f,   1,  0,  0,
-         0.5f,  0.5f,  0.5f,   1,  0,  0,
-        // -X
-        -0.5f, -0.5f, -0.5f,  -1,  0,  0,
-        -0.5f, -0.5f,  0.5f,  -1,  0,  0,
-        -0.5f,  0.5f,  0.5f,  -1,  0,  0,
-        -0.5f, -0.5f, -0.5f,  -1,  0,  0,
-        -0.5f,  0.5f,  0.5f,  -1,  0,  0,
-        -0.5f,  0.5f, -0.5f,  -1,  0,  0,
-        // +Y
-        -0.5f,  0.5f,  0.5f,   0,  1,  0,
-         0.5f,  0.5f,  0.5f,   0,  1,  0,
-         0.5f,  0.5f, -0.5f,   0,  1,  0,
-        -0.5f,  0.5f,  0.5f,   0,  1,  0,
-         0.5f,  0.5f, -0.5f,   0,  1,  0,
-        -0.5f,  0.5f, -0.5f,   0,  1,  0,
-        // -Y
-        -0.5f, -0.5f, -0.5f,   0, -1,  0,
-         0.5f, -0.5f, -0.5f,   0, -1,  0,
-         0.5f, -0.5f,  0.5f,   0, -1,  0,
-        -0.5f, -0.5f, -0.5f,   0, -1,  0,
-         0.5f, -0.5f,  0.5f,   0, -1,  0,
-        -0.5f, -0.5f,  0.5f,   0, -1,  0,
-    };
     GLuint vao = 0, vbo = 0;
     glGenVertexArrays(1, &vao);
     glGenBuffers(1, &vbo);
     if (vao == 0 || vbo == 0) {
-        std::cerr << "Could not create the cube VAO/VBO.\n";
+        std::cerr << "Could not create the viewer VAO/VBO.\n";
         glDeleteBuffers(1, &vbo);
         glDeleteVertexArrays(1, &vao);
         glDeleteProgram(program);
@@ -282,20 +240,84 @@ int main() {
     }
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-    constexpr GLsizei vertex_stride = 6 * sizeof(float);
+    GLsizei box_count, sphere_count, capsule_count;
+    {
+        // Six outward-CCW faces, two triangles each, unit side length. No indices.
+        constexpr std::array<viewer::Vertex, 36> box{{
+            // +Z
+            {-0.5f, -0.5f,  0.5f,   0,  0,  1},
+             {0.5f, -0.5f,  0.5f,   0,  0,  1},
+             {0.5f,  0.5f,  0.5f,   0,  0,  1},
+            {-0.5f, -0.5f,  0.5f,   0,  0,  1},
+             {0.5f,  0.5f,  0.5f,   0,  0,  1},
+            {-0.5f,  0.5f,  0.5f,   0,  0,  1},
+            // -Z
+             {0.5f, -0.5f, -0.5f,   0,  0, -1},
+            {-0.5f, -0.5f, -0.5f,   0,  0, -1},
+            {-0.5f,  0.5f, -0.5f,   0,  0, -1},
+             {0.5f, -0.5f, -0.5f,   0,  0, -1},
+            {-0.5f,  0.5f, -0.5f,   0,  0, -1},
+             {0.5f,  0.5f, -0.5f,   0,  0, -1},
+            // +X
+             {0.5f, -0.5f,  0.5f,   1,  0,  0},
+             {0.5f, -0.5f, -0.5f,   1,  0,  0},
+             {0.5f,  0.5f, -0.5f,   1,  0,  0},
+             {0.5f, -0.5f,  0.5f,   1,  0,  0},
+             {0.5f,  0.5f, -0.5f,   1,  0,  0},
+             {0.5f,  0.5f,  0.5f,   1,  0,  0},
+            // -X
+            {-0.5f, -0.5f, -0.5f,  -1,  0,  0},
+            {-0.5f, -0.5f,  0.5f,  -1,  0,  0},
+            {-0.5f,  0.5f,  0.5f,  -1,  0,  0},
+            {-0.5f, -0.5f, -0.5f,  -1,  0,  0},
+            {-0.5f,  0.5f,  0.5f,  -1,  0,  0},
+            {-0.5f,  0.5f, -0.5f,  -1,  0,  0},
+            // +Y
+            {-0.5f,  0.5f,  0.5f,   0,  1,  0},
+             {0.5f,  0.5f,  0.5f,   0,  1,  0},
+             {0.5f,  0.5f, -0.5f,   0,  1,  0},
+            {-0.5f,  0.5f,  0.5f,   0,  1,  0},
+             {0.5f,  0.5f, -0.5f,   0,  1,  0},
+            {-0.5f,  0.5f, -0.5f,   0,  1,  0},
+            // -Y
+            {-0.5f, -0.5f, -0.5f,   0, -1,  0},
+             {0.5f, -0.5f, -0.5f,   0, -1,  0},
+             {0.5f, -0.5f,  0.5f,   0, -1,  0},
+            {-0.5f, -0.5f, -0.5f,   0, -1,  0},
+             {0.5f, -0.5f,  0.5f,   0, -1,  0},
+            {-0.5f, -0.5f,  0.5f,   0, -1,  0},
+        }};
+        constexpr int segments = 32, hemisphere_divisions = 8;
+        std::vector<viewer::Vertex> vertices;
+        // 36 box vertices, then two curved meshes with one extra cylinder band.
+        vertices.reserve(box.size() + 6 * segments * (4 * hemisphere_divisions - 1));
+        vertices.insert(vertices.end(), box.begin(), box.end());
+        box_count = static_cast<GLsizei>(vertices.size());
+        viewer::append_sphere(vertices, physics::geometry::Sphere{0.65}, segments, 2 * hemisphere_divisions);
+        sphere_count = static_cast<GLsizei>(vertices.size()) - box_count;
+        viewer::append_capsule(vertices, physics::geometry::Capsule{0.48, 0.48}, segments, hemisphere_divisions);
+        capsule_count = static_cast<GLsizei>(vertices.size()) - box_count - sphere_count;
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(viewer::Vertex)),
+                     vertices.data(), GL_STATIC_DRAW);
+    }
+    constexpr GLsizei vertex_stride = sizeof(viewer::Vertex);
+    static_assert(offsetof(viewer::Vertex, px) == 0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, vertex_stride, nullptr);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, vertex_stride, reinterpret_cast<const void*>(3 * sizeof(float)));
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, vertex_stride,
+                          reinterpret_cast<const void*>(offsetof(viewer::Vertex, nx)));
     glEnableVertexAttribArray(1);
     glUseProgram(program);
     glUniform3f(light_position_location, 2.5f, 3.5f, 4.0f);
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
     glEnable(GL_DEPTH_TEST);
 
-    double azimuth = std::numbers::pi / 4.0;
+    double azimuth = 0.0;
     double elevation = 25.0 * std::numbers::pi / 180.0;
-    double distance = 4.0;
+    constexpr double shape_spacing = 1.8;
+    const Mat4 sphere_model = model_matrix({});
+    const Mat4 capsule_model = model_matrix({{shape_spacing, 0.0, 0.0}, {}});
+    double distance = 6.5;
     double previous_time = glfwGetTime();
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
@@ -318,7 +340,7 @@ int main() {
                             (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS ? 1.0 : 0.0);
         azimuth += horizontal * 1.1 * elapsed;
         elevation = std::clamp(elevation + vertical * 1.1 * elapsed, -1.4, 1.4);
-        distance = std::max(1.2, distance + zoom * 2.0 * elapsed);
+        distance = std::max(3.0, distance + zoom * 2.0 * elapsed);
 
         glfwGetFramebufferSize(window, &width, &height);
         if (width <= 0 || height <= 0) {
@@ -329,17 +351,22 @@ int main() {
         const Vec3 eye{distance * std::cos(elevation) * std::sin(azimuth), distance * std::sin(elevation),
                        distance * std::cos(elevation) * std::cos(azimuth)};
         // A fixed finite axis and GLFW's elapsed time establish valid inputs.
-        const physics::math::Transform model{{}, *physics::math::from_axis_angle({0.0, 1.0, 0.0}, 0.35 * now)};
-        const Mat4 model_upload = model_matrix(model);
+        const physics::math::Transform box_model{{-shape_spacing, 0.0, 0.0},
+            *physics::math::from_axis_angle({0.0, 1.0, 0.0}, 0.35 * now)};
+        const Mat4 box_upload = model_matrix(box_model);
         const Mat4 view_upload = view_matrix(eye);
         const Mat4 projection_upload = projection_matrix(static_cast<double>(width) / height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glUniformMatrix4fv(model_location, 1, GL_FALSE, model_upload.data());
         glUniformMatrix4fv(view_location, 1, GL_FALSE, view_upload.data());
         glUniformMatrix4fv(projection_location, 1, GL_FALSE, projection_upload.data());
         glUniform3f(view_position_location, static_cast<float>(eye.x), static_cast<float>(eye.y),
                     static_cast<float>(eye.z));
-        glDrawArrays(GL_TRIANGLES, 0, 36);
+        glUniformMatrix4fv(model_location, 1, GL_FALSE, box_upload.data());
+        glDrawArrays(GL_TRIANGLES, 0, box_count);
+        glUniformMatrix4fv(model_location, 1, GL_FALSE, sphere_model.data());
+        glDrawArrays(GL_TRIANGLES, box_count, sphere_count);
+        glUniformMatrix4fv(model_location, 1, GL_FALSE, capsule_model.data());
+        glDrawArrays(GL_TRIANGLES, box_count + sphere_count, capsule_count);
         glfwSwapBuffers(window);
     }
 

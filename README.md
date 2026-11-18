@@ -47,21 +47,32 @@ The last path is for Visual Studio's multi-configuration generator; with Ninja
 or MinGW Makefiles, run `.\build-viewer\viewer\buro_viewer.exe`. As with the
 physics tests, MinGW runtime DLLs must be on `PATH`, or configure static runtime
 linking with `-DCMAKE_EXE_LINKER_FLAGS=-static`. An OpenGL 3.3-capable graphics
-driver is required. The 800 × 600 **Buro Viewer** window displays one rotating,
-unit-side cube with per-fragment Blinn–Phong lighting on a dark background.
+driver is required. The 800 × 600 **Buro Viewer** window displays a rotating
+unit box, a sphere, and an upright capsule with per-fragment Blinn–Phong lighting.
 Left/Right orbit horizontally, Up/Down change elevation, W zooms in, and S zooms
 out. Escape or the window's close button exits. Camera movement uses elapsed frame
 time; elevation is limited to ±1.4 radians to avoid the world-up singularity and
-distance stays at least 1.2 units to keep the eye outside the cube. The camera
-initially looks at the origin from distance 4 and elevation 25 degrees.
+distance stays at least 3 units to keep the eye outside the shapes. The camera
+initially looks at the origin from distance 6.5 and elevation 25 degrees.
 
 GLFW 3.5.1 creates the window/context and handles input/events. It is fetched
 from the official source archive with a pinned SHA-256; the first enabled
 configure requires network access. Vendored GLAD2 2.0.8 code loads OpenGL 3.3
 Core function pointers through GLFW; building needs no Python or generator.
-The 36 vertices interleave local positions (attribute 0) and outward face normals
-(attribute 1) in one VBO. Vertices at the same corner carry different normals on
-different faces, keeping edges sharp. The vertex shader applies
+Vertices interleave local positions (attribute 0) and outward normals (attribute
+1). The box uses separate face normals at shared corners to keep edges sharp.
+The sphere uses latitude-longitude rings, wraps the seam to the first longitude,
+and uses triangle fans at the poles to avoid collapsed faces. The capsule follows
+Buro's local Y axis and half-length convention: its cylinder spans
+`[-half_length, +half_length]`, and a hemisphere extends from each end.
+Both junctions share positions and radial normals. At zero half-length the
+cylinder band is omitted, giving the same mesh as a sphere at equal resolution.
+Analytical normals shade the curved surfaces smoothly.
+
+The CPU generator produces render approximations of the exact collision shapes
+without OpenGL or physics simulation. The viewer uploads all three vertex ranges
+to one VBO at startup and draws each with a separate rigid transform. The vertex
+shader applies
 `Projection * View * Model * local_position` using three separate uniforms and
 passes world positions and normals to the fragment shader. A rigid Model matrix
 transforms normals with its rotation alone; a future general affine transform
@@ -74,7 +85,7 @@ view directions. Direct specular applies only to light-facing surfaces. The ligh
 stays fixed at `(2.5, 3.5, 4.0)` in world space, while camera motion changes the
 view direction and can move the highlight.
 
-Model is a slow positive rotation about world +Y, View places the orbit
+The box rotates slowly about its +Y axis. View places the orbit
 camera looking down its local -Z axis, and Projection provides a 50-degree
 vertical perspective with near/far planes 0.1/100 and OpenGL NDC depth `[-1, 1]`.
 
@@ -89,10 +100,12 @@ preserving aspect on resize. A zero-sized minimized framebuffer skips drawing an
 waits for events without accumulating idle camera motion.
 
 The viewer links GLFW, GLAD, and the header-only `physics_math` primitives; it
-does not link dynamics or geometry. Graphics dependencies remain outside the
+uses the public shape definitions without linking dynamics or collision algorithms.
+Graphics dependencies remain outside the
 physics libraries. `BURO_BUILD_VIEWER` defaults to `OFF`: physics-only builds
-fetch no graphics dependencies and retain the existing eight CTest suites. The
-interactive viewer is not registered as a CTest test.
+fetch no graphics dependencies and retain the existing eight CTest suites.
+Viewer builds add the CPU-only `viewer_mesh_tests` suite; the interactive viewer
+is not registered as a CTest test.
 
 ## Mathematical conventions
 
