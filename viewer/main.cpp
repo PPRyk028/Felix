@@ -1,6 +1,7 @@
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
 
+#include "collision_debug.h"
 #include "mesh_geometry.h"
 #include "simulation.h"
 #include "physics/geometry/shapes.h"
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <numbers>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -90,7 +92,42 @@ GLuint compile_shader(GLenum type, const char* source) {
     return shader;
 }
 
-GLuint create_program() {
+GLuint link_program(const char* vertex_source, const char* fragment_source) {
+    const GLuint vertex = compile_shader(GL_VERTEX_SHADER, vertex_source);
+    if (vertex == 0) {
+        return 0;
+    }
+    const GLuint fragment = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
+    if (fragment == 0) {
+        glDeleteShader(vertex);
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    if (program == 0) {
+        std::cerr << "Could not create an OpenGL shader program.\n";
+    } else {
+        glAttachShader(program, vertex);
+        glAttachShader(program, fragment);
+        glLinkProgram(program);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (linked != GL_TRUE) {
+            GLint length = 0;
+            glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
+            std::string log(static_cast<std::size_t>(length), '\0');
+            glGetProgramInfoLog(program, length, nullptr, log.data());
+            std::cerr << "Shader program linking failed:\n" << log.c_str() << '\n';
+            glDeleteProgram(program);
+            program = 0;
+        }
+    }
+    // The linked program retains its executable; shader objects are no longer needed.
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    return program;
+}
+
+GLuint create_lit_program() {
     constexpr const char* vertex_source = R"glsl(#version 330 core
 layout (location = 0) in vec3 a_position;
 layout (location = 1) in vec3 a_normal;
@@ -133,39 +170,27 @@ void main() {
     fragment_color = vec4(albedo * (ambient + diffuse) + vec3(specular_strength * specular), 1.0);
 }
 )glsl";
+    return link_program(vertex_source, fragment_source);
+}
 
-    const GLuint vertex = compile_shader(GL_VERTEX_SHADER, vertex_source);
-    if (vertex == 0) {
-        return 0;
-    }
-    const GLuint fragment = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
-    if (fragment == 0) {
-        glDeleteShader(vertex);
-        return 0;
-    }
-    GLuint program = glCreateProgram();
-    if (program == 0) {
-        std::cerr << "Could not create an OpenGL shader program.\n";
-    } else {
-        glAttachShader(program, vertex);
-        glAttachShader(program, fragment);
-        glLinkProgram(program);
-        GLint linked = GL_FALSE;
-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
-        if (linked != GL_TRUE) {
-            GLint length = 0;
-            glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
-            std::string log(static_cast<std::size_t>(length), '\0');
-            glGetProgramInfoLog(program, length, nullptr, log.data());
-            std::cerr << "Shader program linking failed:\n" << log.c_str() << '\n';
-            glDeleteProgram(program);
-            program = 0;
-        }
-    }
-    // The linked program retains its executable; shader objects are no longer needed.
-    glDeleteShader(vertex);
-    glDeleteShader(fragment);
-    return program;
+GLuint create_debug_program() {
+    return link_program(R"glsl(#version 330 core
+layout (location = 0) in vec3 a_position;
+layout (location = 1) in vec3 a_color;
+uniform mat4 u_view;
+uniform mat4 u_projection;
+out vec3 debug_color;
+void main() {
+    gl_Position = u_projection * u_view * vec4(a_position, 1.0);
+    debug_color = a_color;
+}
+)glsl", R"glsl(#version 330 core
+in vec3 debug_color;
+out vec4 fragment_color;
+void main() {
+    fragment_color = vec4(debug_color, 1.0);
+}
+)glsl");
 }
 
 } // namespace
@@ -208,7 +233,7 @@ int main() {
         glViewport(0, 0, framebuffer_width, framebuffer_height);
     });
 
-    const GLuint program = create_program();
+    const GLuint program = create_lit_program();
     if (program == 0) {
         glfwDestroyWindow(window);
         glfwTerminate();
@@ -313,14 +338,50 @@ int main() {
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
     glEnable(GL_DEPTH_TEST);
 
+    const GLuint debug_program = create_debug_program();
+    const GLint debug_view = debug_program ? glGetUniformLocation(debug_program, "u_view") : -1;
+    const GLint debug_projection = debug_program ? glGetUniformLocation(debug_program, "u_projection") : -1;
+    GLuint debug_vao = 0, debug_vbo = 0;
+    glGenVertexArrays(1, &debug_vao);
+    glGenBuffers(1, &debug_vbo);
+    int result = EXIT_SUCCESS;
+    if (debug_view < 0 || debug_projection < 0 || debug_vao == 0 || debug_vbo == 0) {
+        std::cerr << "Could not initialize the collision debug draw pass.\n";
+        result = EXIT_FAILURE;
+    } else {
+        glBindVertexArray(debug_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, debug_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(viewer::DebugLines::vertices), nullptr, GL_DYNAMIC_DRAW);
+        constexpr GLsizei debug_stride = sizeof(viewer::DebugVertex);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, debug_stride, nullptr);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, debug_stride,
+                              reinterpret_cast<const void*>(offsetof(viewer::DebugVertex, red)));
+        glEnableVertexAttribArray(1);
+        if (glGetError() != GL_NO_ERROR) {
+            std::cerr << "Could not allocate or configure the collision debug buffer.\n";
+            result = EXIT_FAILURE;
+        }
+    }
+
+    int pending_mode = 0;
+    glfwSetWindowUserPointer(window, &pending_mode);
+    glfwSetKeyCallback(window, [](GLFWwindow* target, int key, int, int action, int) {
+        if (action == GLFW_PRESS && (key == GLFW_KEY_1 || key == GLFW_KEY_2 || key == GLFW_KEY_3)) {
+            *static_cast<int*>(glfwGetWindowUserPointer(target)) = key;
+        }
+    });
+    const physics::geometry::ConvexShape shape_a = physics::geometry::Box{{0.5, 0.5, 0.5}};
+    const physics::geometry::ConvexShape shape_b = physics::geometry::Sphere{viewer::sphere_radius};
+    bool live = true;
+    double next_title_time = 0.0;
     double azimuth = 0.0;
     double elevation = 25.0 * std::numbers::pi / 180.0;
     auto demo = viewer::make_demo();
-    int result = EXIT_SUCCESS;
     double distance = 6.5;
     double previous_time = glfwGetTime();
 
-    while (glfwWindowShouldClose(window) == GLFW_FALSE) {
+    while (result == EXIT_SUCCESS && glfwWindowShouldClose(window) == GLFW_FALSE) {
         glfwPollEvents();
         const double now = glfwGetTime();
         const double elapsed = now - previous_time;
@@ -348,19 +409,48 @@ int main() {
         elevation = std::clamp(elevation + vertical * 1.1 * elapsed, -1.4, 1.4);
         distance = std::max(3.0, distance + zoom * 2.0 * elapsed);
 
-        if (const char* failed_body = viewer::advance_frame(demo, elapsed)) {
-            std::cerr << "Rigid-body integration failed for the " << failed_body << ".\n";
-            result = EXIT_FAILURE;
-            break;
+        const int selected_mode = std::exchange(pending_mode, 0);
+        if (selected_mode != 0) {
+            live = selected_mode == GLFW_KEY_1;
+            demo = viewer::make_demo();
+            if (!live) {
+                demo.box.body.position = {-1.4, 0.0, 0.0};
+                demo.sphere.body.position = {-1.4 + (selected_mode == GLFW_KEY_2 ? 1.8 : 1.0), 0.1, 0.1};
+                demo.box.previous_pose = {demo.box.body.position, demo.box.body.orientation};
+                demo.sphere.previous_pose = {demo.sphere.body.position, demo.sphere.body.orientation};
+            }
+        } else if (live) {
+            if (const char* failed_body = viewer::advance_frame(demo, elapsed)) {
+                std::cerr << "Rigid-body integration failed for the " << failed_body << ".\n";
+                result = EXIT_FAILURE;
+                break;
+            }
+        } else {
+            const int slide = (glfwGetKey(window, GLFW_KEY_L) == GLFW_PRESS) -
+                              (glfwGetKey(window, GLFW_KEY_J) == GLFW_PRESS);
+            auto& sphere = demo.sphere;
+            sphere.body.position.x = std::clamp(sphere.body.position.x + 0.65 * slide * std::min(elapsed, 0.1),
+                                                demo.box.body.position.x + 0.75, 0.65);
+            sphere.previous_pose.translation = sphere.body.position;
         }
         const double alpha = demo.accumulator / viewer::fixed_dt;
         const Vec3 eye{distance * std::cos(elevation) * std::sin(azimuth), distance * std::sin(elevation),
                        distance * std::cos(elevation) * std::cos(azimuth)};
-        const Mat4 box_model = model_matrix(viewer::render_pose(demo.box, alpha));
-        const Mat4 sphere_model = model_matrix(viewer::render_pose(demo.sphere, alpha));
+        const auto box_pose = viewer::render_pose(demo.box, alpha);
+        const auto sphere_pose = viewer::render_pose(demo.sphere, alpha);
+        const auto query = viewer::query_collision(shape_a, shape_b, box_pose, sphere_pose);
+        const auto lines = viewer::collision_lines(query, box_pose);
+        if (selected_mode != 0 || now >= next_title_time) {
+            glfwSetWindowTitle(window, viewer::collision_title(query).data());
+            next_title_time = now + 0.15;
+        }
+        const Mat4 box_model = model_matrix(box_pose);
+        const Mat4 sphere_model = model_matrix(sphere_pose);
         const Mat4 capsule_model = model_matrix(viewer::render_pose(demo.capsule, alpha));
         const Mat4 view_upload = view_matrix(eye);
         const Mat4 projection_upload = projection_matrix(static_cast<double>(width) / height);
+        glUseProgram(program);
+        glBindVertexArray(vao);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glUniformMatrix4fv(view_location, 1, GL_FALSE, view_upload.data());
         glUniformMatrix4fv(projection_location, 1, GL_FALSE, projection_upload.data());
@@ -372,11 +462,26 @@ int main() {
         glDrawArrays(GL_TRIANGLES, box_count, sphere_count);
         glUniformMatrix4fv(model_location, 1, GL_FALSE, capsule_model.data());
         glDrawArrays(GL_TRIANGLES, box_count + sphere_count, capsule_count);
+        if (lines.count != 0) {
+            glDisable(GL_DEPTH_TEST);
+            glUseProgram(debug_program);
+            glBindVertexArray(debug_vao);
+            // The debug VBO remains bound; the lit VAO retains its own attribute buffers.
+            glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(lines.count * sizeof(viewer::DebugVertex)),
+                            lines.vertices.data());
+            glUniformMatrix4fv(debug_view, 1, GL_FALSE, view_upload.data());
+            glUniformMatrix4fv(debug_projection, 1, GL_FALSE, projection_upload.data());
+            glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.count));
+            glEnable(GL_DEPTH_TEST);
+        }
         glfwSwapBuffers(window);
     }
 
     // GPU resources must be released while their context is still current.
     glUseProgram(0);
+    glDeleteBuffers(1, &debug_vbo);
+    glDeleteVertexArrays(1, &debug_vao);
+    glDeleteProgram(debug_program);
     glDeleteBuffers(1, &vbo);
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(program);

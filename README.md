@@ -99,6 +99,27 @@ blends the last two physics poses using linear translation and shortest-path
 quaternion SLERP. This adds about one step of visual latency and never feeds
 back into physics.
 
+The Box–Sphere overlay queries the exact convex shapes at the same interpolated
+poses used for drawing. Press **1** to restart live physics, **2** for a paused
+separated pose, or **3** for a paused overlapping pose. In either paused mode,
+hold **J** or **L** to move the sphere toward or away from the box along world X.
+These controls edit and synchronize the paused body poses; query results never
+change them or apply collision response at a physics step.
+
+Cyan and orange crosses mark the A and B witnesses. A yellow segment shows
+certified GJK separation; its normal points from A to B. A pink segment joins
+the approximate EPA witnesses, and a green arrow from B points in the direction
+to move B out of A. The arrow has a fixed display length. Both witnesses are
+returned in A-local space, so both use A's world transform; normals use only
+its rotation. Lines are drawn over the lit meshes so even interior witnesses
+remain visible. EPA witnesses can lie slightly inside the shapes and are not
+exact surface contacts or a contact manifold.
+
+The title reports GJK distance, or the EPA final-face depth estimate, global
+minimum-depth bounds, and a separate upper bound for displacement along the
+returned normal. The global upper bound need not suffice along that direction.
+Unresolved queries show their status and stage without drawing old witnesses.
+
 View places the orbit
 camera looking down its local -Z axis, and Projection provides a 50-degree
 vertical perspective with near/far planes 0.1/100 and OpenGL NDC depth `[-1, 1]`.
@@ -113,13 +134,12 @@ updates the viewport and the projection uses current framebuffer pixel dimension
 preserving aspect on resize. A zero-sized minimized framebuffer skips drawing and
 waits for events without accumulating idle camera motion.
 
-The viewer links GLFW, GLAD, and the header-only `physics_dynamics` target,
-which depends on `physics_math`. It uses the public shape definitions without
-linking collision algorithms.
+The viewer links GLFW, GLAD, `physics_dynamics`, and the public
+`physics_geometry` queries. Both physics targets use `physics_math`.
 Graphics dependencies remain outside the
 physics libraries. `BURO_BUILD_VIEWER` defaults to `OFF`: physics-only builds
 fetch no graphics dependencies and retain the existing eight CTest suites.
-Viewer builds add CPU-only mesh and simulation suites; the interactive viewer
+Viewer builds add CPU-only mesh, simulation, and collision debug suites; the interactive viewer
 is not registered as a CTest test.
 
 ## Mathematical conventions
