@@ -2,6 +2,7 @@
 #include <GLFW/glfw3.h>
 
 #include "mesh_geometry.h"
+#include "simulation.h"
 #include "physics/geometry/shapes.h"
 #include "physics/math/mat3.h"
 #include "physics/math/quat.h"
@@ -293,7 +294,7 @@ int main() {
         vertices.reserve(box.size() + 6 * segments * (4 * hemisphere_divisions - 1));
         vertices.insert(vertices.end(), box.begin(), box.end());
         box_count = static_cast<GLsizei>(vertices.size());
-        viewer::append_sphere(vertices, physics::geometry::Sphere{0.65}, segments, 2 * hemisphere_divisions);
+        viewer::append_sphere(vertices, physics::geometry::Sphere{viewer::sphere_radius}, segments, 2 * hemisphere_divisions);
         sphere_count = static_cast<GLsizei>(vertices.size()) - box_count;
         viewer::append_capsule(vertices, physics::geometry::Capsule{0.48, 0.48}, segments, hemisphere_divisions);
         capsule_count = static_cast<GLsizei>(vertices.size()) - box_count - sphere_count;
@@ -314,9 +315,8 @@ int main() {
 
     double azimuth = 0.0;
     double elevation = 25.0 * std::numbers::pi / 180.0;
-    constexpr double shape_spacing = 1.8;
-    const Mat4 sphere_model = model_matrix({});
-    const Mat4 capsule_model = model_matrix({{shape_spacing, 0.0, 0.0}, {}});
+    auto demo = viewer::make_demo();
+    int result = EXIT_SUCCESS;
     double distance = 6.5;
     double previous_time = glfwGetTime();
 
@@ -331,6 +331,12 @@ int main() {
         if (glfwWindowShouldClose(window) == GLFW_TRUE) {
             break;
         }
+        glfwGetFramebufferSize(window, &width, &height);
+        if (width <= 0 || height <= 0 || glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE) {
+            glfwWaitEvents();
+            previous_time = glfwGetTime();
+            continue;
+        }
         // Speeds are radians/second and world units/second, independent of FPS.
         const double horizontal = (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS ? 1.0 : 0.0) -
                                   (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS ? 1.0 : 0.0);
@@ -342,18 +348,17 @@ int main() {
         elevation = std::clamp(elevation + vertical * 1.1 * elapsed, -1.4, 1.4);
         distance = std::max(3.0, distance + zoom * 2.0 * elapsed);
 
-        glfwGetFramebufferSize(window, &width, &height);
-        if (width <= 0 || height <= 0) {
-            glfwWaitEvents(); // Avoid spinning while minimized.
-            previous_time = glfwGetTime(); // Do not accumulate camera motion while idle.
-            continue;
+        if (const char* failed_body = viewer::advance_frame(demo, elapsed)) {
+            std::cerr << "Rigid-body integration failed for the " << failed_body << ".\n";
+            result = EXIT_FAILURE;
+            break;
         }
+        const double alpha = demo.accumulator / viewer::fixed_dt;
         const Vec3 eye{distance * std::cos(elevation) * std::sin(azimuth), distance * std::sin(elevation),
                        distance * std::cos(elevation) * std::cos(azimuth)};
-        // A fixed finite axis and GLFW's elapsed time establish valid inputs.
-        const physics::math::Transform box_model{{-shape_spacing, 0.0, 0.0},
-            *physics::math::from_axis_angle({0.0, 1.0, 0.0}, 0.35 * now)};
-        const Mat4 box_upload = model_matrix(box_model);
+        const Mat4 box_model = model_matrix(viewer::render_pose(demo.box, alpha));
+        const Mat4 sphere_model = model_matrix(viewer::render_pose(demo.sphere, alpha));
+        const Mat4 capsule_model = model_matrix(viewer::render_pose(demo.capsule, alpha));
         const Mat4 view_upload = view_matrix(eye);
         const Mat4 projection_upload = projection_matrix(static_cast<double>(width) / height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -361,7 +366,7 @@ int main() {
         glUniformMatrix4fv(projection_location, 1, GL_FALSE, projection_upload.data());
         glUniform3f(view_position_location, static_cast<float>(eye.x), static_cast<float>(eye.y),
                     static_cast<float>(eye.z));
-        glUniformMatrix4fv(model_location, 1, GL_FALSE, box_upload.data());
+        glUniformMatrix4fv(model_location, 1, GL_FALSE, box_model.data());
         glDrawArrays(GL_TRIANGLES, 0, box_count);
         glUniformMatrix4fv(model_location, 1, GL_FALSE, sphere_model.data());
         glDrawArrays(GL_TRIANGLES, box_count, sphere_count);
@@ -377,5 +382,5 @@ int main() {
     glDeleteProgram(program);
     glfwDestroyWindow(window);
     glfwTerminate();
-    return EXIT_SUCCESS;
+    return result;
 }

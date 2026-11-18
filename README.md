@@ -85,7 +85,21 @@ view directions. Direct specular applies only to light-facing surfaces. The ligh
 stays fixed at `(2.5, 3.5, 4.0)` in world space, while camera motion changes the
 view direction and can move the highlight.
 
-The box rotates slowly about its +Y axis. View places the orbit
+The box and sphere are Buro dynamic rigid bodies. World-space springs pull
+them toward fixed anchors, and linear damping keeps the motion bounded. The
+box spins from its initial angular velocity. The capsule is static because
+Buro does not yet provide capsule inertia. There is no collision response,
+constraint solving, or PhysicsWorld.
+
+Physics advances at a fixed 120 Hz independently of the render rate. A frame
+contributes at most 150 ms and runs at most 16 steps; excess whole-step time
+is discarded, leaving the fractional remainder. Minimized windows wait for
+events without adding the wait to the accumulator. For display, the remainder
+blends the last two physics poses using linear translation and shortest-path
+quaternion SLERP. This adds about one step of visual latency and never feeds
+back into physics.
+
+View places the orbit
 camera looking down its local -Z axis, and Projection provides a 50-degree
 vertical perspective with near/far planes 0.1/100 and OpenGL NDC depth `[-1, 1]`.
 
@@ -99,12 +113,13 @@ updates the viewport and the projection uses current framebuffer pixel dimension
 preserving aspect on resize. A zero-sized minimized framebuffer skips drawing and
 waits for events without accumulating idle camera motion.
 
-The viewer links GLFW, GLAD, and the header-only `physics_math` primitives; it
-uses the public shape definitions without linking dynamics or collision algorithms.
+The viewer links GLFW, GLAD, and the header-only `physics_dynamics` target,
+which depends on `physics_math`. It uses the public shape definitions without
+linking collision algorithms.
 Graphics dependencies remain outside the
 physics libraries. `BURO_BUILD_VIEWER` defaults to `OFF`: physics-only builds
 fetch no graphics dependencies and retain the existing eight CTest suites.
-Viewer builds add the CPU-only `viewer_mesh_tests` suite; the interactive viewer
+Viewer builds add CPU-only mesh and simulation suites; the interactive viewer
 is not registered as a CTest test.
 
 ## Mathematical conventions

@@ -16,16 +16,20 @@ FetchContent_MakeAvailable(glfw)
 add_library(buro_glad STATIC third_party/glad/src/gl.c)
 target_include_directories(buro_glad SYSTEM PUBLIC third_party/glad/include)
 
-add_executable(buro_viewer main.cpp mesh_geometry.cpp)
+add_executable(buro_viewer main.cpp mesh_geometry.cpp simulation.cpp)
 target_compile_features(buro_viewer PRIVATE cxx_std_20)
 target_compile_definitions(buro_viewer PRIVATE GLFW_INCLUDE_NONE)
-target_link_libraries(buro_viewer PRIVATE glfw buro_glad physics_math)
+target_link_libraries(buro_viewer PRIVATE glfw buro_glad physics_dynamics)
 
 add_executable(viewer_mesh_tests mesh_geometry_tests.cpp mesh_geometry.cpp)
 target_link_libraries(viewer_mesh_tests PRIVATE physics_math)
 add_test(NAME viewer_mesh_tests COMMAND viewer_mesh_tests)
 
-foreach(target IN ITEMS buro_viewer viewer_mesh_tests)
+add_executable(viewer_simulation_tests simulation_tests.cpp simulation.cpp)
+target_link_libraries(viewer_simulation_tests PRIVATE physics_dynamics)
+add_test(NAME viewer_simulation_tests COMMAND viewer_simulation_tests)
+
+foreach(target IN ITEMS buro_viewer viewer_mesh_tests viewer_simulation_tests)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /WX /permissive-)
     else()
