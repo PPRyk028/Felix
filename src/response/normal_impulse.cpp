@@ -37,8 +37,15 @@ struct Velocity {
     Vec3 angular;
 };
 
-Vec3 point_velocity(Velocity velocity, Vec3 arm) {
-    return velocity.linear + math::cross(velocity.angular, arm);
+double cross_product_scale(Vec3 angular, Vec3 arm) {
+    return std::max({std::abs(angular.y * arm.z), std::abs(angular.z * arm.y),
+                     std::abs(angular.z * arm.x), std::abs(angular.x * arm.z),
+                     std::abs(angular.x * arm.y), std::abs(angular.y * arm.x)});
+}
+
+double point_velocity_scale(Velocity velocity, Vec3 arm, Vec3 rotational, Vec3 combined) {
+    return std::max({max_component(velocity.linear), max_component(rotational),
+                     cross_product_scale(velocity.angular, arm), max_component(combined)});
 }
 
 } // namespace
@@ -73,8 +80,10 @@ NormalImpulseResult apply_normal_contact_impulse(RigidBody& a, RigidBody& b,
 
     const Velocity before_a = fixed_a ? Velocity{} : Velocity{a.linear_velocity, a.angular_velocity};
     const Velocity before_b = fixed_b ? Velocity{} : Velocity{b.linear_velocity, b.angular_velocity};
-    const Vec3 contact_velocity_a = point_velocity(before_a, arm_a);
-    const Vec3 contact_velocity_b = point_velocity(before_b, arm_b);
+    const Vec3 rotational_velocity_a = math::cross(before_a.angular, arm_a);
+    const Vec3 rotational_velocity_b = math::cross(before_b.angular, arm_b);
+    const Vec3 contact_velocity_a = before_a.linear + rotational_velocity_a;
+    const Vec3 contact_velocity_b = before_b.linear + rotational_velocity_b;
     const double closing = math::dot(contact_velocity_b - contact_velocity_a, normal);
     if (!std::isfinite(closing)) {
         return {};
@@ -108,12 +117,18 @@ NormalImpulseResult apply_normal_contact_impulse(RigidBody& a, RigidBody& b,
     if (!finite(after_a.linear) || !finite(after_a.angular) || !finite(after_b.linear) || !finite(after_b.angular)) {
         return {};
     }
-    const Vec3 next_contact_velocity_a = point_velocity(after_a, arm_a);
-    const Vec3 next_contact_velocity_b = point_velocity(after_b, arm_b);
+    const Vec3 next_rotational_velocity_a = math::cross(after_a.angular, arm_a);
+    const Vec3 next_rotational_velocity_b = math::cross(after_b.angular, arm_b);
+    const Vec3 next_contact_velocity_a = after_a.linear + next_rotational_velocity_a;
+    const Vec3 next_contact_velocity_b = after_b.linear + next_rotational_velocity_b;
     const double remaining = math::dot(next_contact_velocity_b - next_contact_velocity_a, normal);
-    const double speed_scale = std::max({max_component(contact_velocity_a), max_component(contact_velocity_b),
-                                         max_component(next_contact_velocity_a), max_component(next_contact_velocity_b)});
-    if (!std::isfinite(remaining) || std::abs(remaining) > roundoff * speed_scale) {
+    // Cancellation can hide large addition or cross-product operands in the net velocity.
+    const double speed_scale = std::max({point_velocity_scale(before_a, arm_a, rotational_velocity_a, contact_velocity_a),
+                                         point_velocity_scale(before_b, arm_b, rotational_velocity_b, contact_velocity_b),
+                                         point_velocity_scale(after_a, arm_a, next_rotational_velocity_a, next_contact_velocity_a),
+                                         point_velocity_scale(after_b, arm_b, next_rotational_velocity_b, next_contact_velocity_b)});
+    if (!std::isfinite(remaining) || !std::isfinite(speed_scale) ||
+        std::abs(remaining) > roundoff * speed_scale) {
         return {};
     }
     if (!fixed_a) {

@@ -348,6 +348,128 @@ void randomized() {
     }
 }
 
+// Differences of kinetic energies near 1e20 lose the order-one impulse work.
+double kinetic_change(const RigidBody& before, const RigidBody& after) {
+    const Vec3 delta_v = after.linear_velocity - before.linear_velocity;
+    const Vec3 delta_spin = after.angular_velocity - before.angular_velocity;
+    return dot(momentum(before) + (0.5 * before.mass_properties.mass()) * delta_v, delta_v) +
+           dot(world_inertia(before) * (before.angular_velocity + 0.5 * delta_spin), delta_spin);
+}
+
+double cancellation_case(bool two_dynamic, bool axial_spin, Quat rotation, bool swapped) {
+    const Box box{{0.5, 0.5, 0.5}};
+    const Sphere sphere{0.65};
+    auto a = body(require(MassProperties::box(1.5, {1, 1, 1})), {2, -3, 4});
+    auto b = body(two_dynamic ? require(MassProperties::sphere(1, 0.65)) : MassProperties{},
+                  a.position + rotate(rotation, {1, 0.2, 0}));
+    a.orientation = b.orientation = rotation;
+    const auto contact = geometry(box, sphere, a, b);
+    const Vec3 normal = rotate(rotation, {1, 0, 0});
+    const Vec3 arm = rotate(rotation, contact.point.local_point_a);
+    // In the local fixture the contact is (+0.5,+0.2,0), and Izz = 0.25.
+    constexpr double inverse_effective_a = 2.0 / 3.0 + 0.16;
+    const double operand_scale = axial_spin ? 1e10 : 4e8;
+    const double speed_error = 64.0 * std::numeric_limits<double>::epsilon() * operand_scale;
+    if (axial_spin) {
+        a.angular_velocity = 1e10 * arm;
+        a.linear_velocity = normal;
+        check(length(cross(a.angular_velocity, arm)) <= speed_error, "Spin is parallel to contact arm");
+    } else {
+        a.angular_velocity = rotate(rotation, {0, 0, 5e8});
+        a.linear_velocity = rotate(rotation, {1e8 + 1, -2.5e8, 0});
+        check(length(a.linear_velocity) > 1e8 && length(point_velocity(a, contact.point.local_point_a)) < 2,
+              "Translation and rotational velocity cancel at the contact");
+    }
+    if (!two_dynamic) {
+        b.linear_velocity = {1e12, -2e12, 3e12};
+        b.angular_velocity = {-1e12, 2e12, -3e12};
+    }
+    const auto reversed = geometry(sphere, box, b, a);
+    const auto before_a = a, before_b = b;
+    const double closing = normal_speed(a, b, contact);
+    check(std::abs(closing + 1.0) <= speed_error, "Analytical closing speed is -1 within operand roundoff");
+    const auto result = swapped ? apply_normal_contact_impulse(b, a, reversed) :
+                                  apply_normal_contact_impulse(a, b, contact);
+    check(result.status == NormalImpulseStatus::Applied,
+          axial_spin ? "Off-axis parallel spin must apply" :
+                       (two_dynamic ? "Dynamic pair cancellation must apply" : "Static pair cancellation must apply"));
+    const double impulse = result.impulse;
+    const double inverse_effective = inverse_effective_a + (two_dynamic ? 1.0 : 0.0);
+    check(near(impulse, -closing / inverse_effective), "Analytical effective mass determines impulse");
+    const double remaining = normal_speed(a, b, contact);
+    check(std::abs(remaining) <= speed_error, "Normal residual within operand roundoff");
+    const double spin_error = 64.0 * std::numeric_limits<double>::epsilon() * length(before_a.angular_velocity);
+    const Vec3 expected_spin_change = rotate(rotation, {0, 0, 0.8 * impulse});
+    check(length((a.linear_velocity - before_a.linear_velocity) + (impulse / 1.5) * normal) <= speed_error &&
+          length((a.angular_velocity - before_a.angular_velocity) - expected_spin_change) <= spin_error,
+          "Analytical velocity increments rotate with the frame and survive order reversal");
+    check(same_nonvelocity(a, before_a) && same_nonvelocity(b, before_b), "Only velocities may change");
+    if (two_dynamic) {
+        check(near(b.linear_velocity, impulse * normal) && near(b.angular_velocity, {}), "Radial sphere impulse");
+        const double linear_scale = length(momentum(before_a)) + length(momentum(before_b)) + impulse;
+        const double angular_scale = length(angular_momentum(before_a)) + length(angular_momentum(before_b));
+        check(near(momentum(a) + momentum(b), momentum(before_a) + momentum(before_b), linear_scale) &&
+              near(angular_momentum(a) + angular_momentum(b),
+                   angular_momentum(before_a) + angular_momentum(before_b), angular_scale),
+              "Linear and angular momentum conserved within operand roundoff");
+    } else {
+        check(same_state(b, before_b), "Static stored velocities and all other fields unchanged");
+    }
+    if (axial_spin) {
+        check(std::abs(dot(a.angular_velocity - before_a.angular_velocity, require(normalized(arm)))) <= spin_error,
+              "Spin along the arm is unchanged");
+    }
+
+    const double work = 0.5 * closing * impulse;
+    check(std::abs(0.5 * (closing + remaining) * impulse - work) <= 0.5 * impulse * speed_error,
+          "Normal impulse work matches the inelastic prediction at contact-speed precision");
+    // Rounding the stored velocity updates can change energy by O(eps*|v|^2).
+    // Bound this separately from contact work, which is of order one.
+    const double energy_error = 8 * std::numeric_limits<double>::epsilon() *
+                                (energy(before_a) + energy(before_b));
+    check(std::abs(kinetic_change(before_a, a) + kinetic_change(before_b, b) - work) <= energy_error,
+          "Stored kinetic-energy change agrees up to velocity storage roundoff");
+    return impulse;
+}
+
+void velocity_cancellation() {
+    const Quat rotated = require(from_axis_angle({1, 2, -3}, 0.7));
+    for (bool two_dynamic : {false, true}) {
+        const double aligned = cancellation_case(two_dynamic, false, {}, false);
+        const double turned = cancellation_case(two_dynamic, false, rotated, false);
+        const double reversed = cancellation_case(two_dynamic, false, rotated, true);
+        // Common rotation introduces roundoff into two large terms of the initial speed.
+        constexpr double rotation_error = 64.0 * std::numeric_limits<double>::epsilon() * 4e8;
+        check(std::abs(aligned - turned) <= rotation_error * aligned && near(turned, reversed),
+              "Impulse equivariance and swapped order under cancellation");
+    }
+    const double spin = cancellation_case(true, true, rotated, false);
+    check(near(spin, cancellation_case(true, true, rotated, true)), "Spin impulse is independent of body order");
+}
+
+void static_scale_isolation() {
+    auto a = body({});
+    a.linear_velocity = {1e12, -2e12, 3e12};
+    a.angular_velocity = {3e12, 2e12, 1e12};
+    auto b = body(require(MassProperties::sphere(1.0 / 3.0, 1)));
+    b.linear_velocity.x = -2.0 * std::numeric_limits<double>::denorm_min();
+    constexpr ContactGeometry centered{{1, 0, 0}, {}};
+    unchanged(a, b, centered, NormalImpulseStatus::NumericalFailure);
+
+    // The largest angular and arm components are parallel, so none of the
+    // six actual cross-product terms overflow.
+    b.linear_velocity = {-1, 0, 0};
+    b.angular_velocity = {1e200, 0, 0};
+    constexpr ContactGeometry long_arm{{1, 0, 0}, {{1e200, 0, 0}, {1e200, 0, 0}, 0}};
+    unsigned char before_a[sizeof a];
+    std::memcpy(before_a, &a, sizeof a);
+    const auto result = apply_normal_contact_impulse(a, b, long_arm);
+    check(result.status == NormalImpulseStatus::Applied && near(result.impulse, 1.0 / 3.0) &&
+          near(b.linear_velocity, {}) && same(b.angular_velocity, {1e200, 0, 0}) &&
+          std::memcmp(&a, before_a, sizeof a) == 0,
+          "Unused parallel-component product must not overflow the scale");
+}
+
 void failures() {
     constexpr double inf = std::numeric_limits<double>::infinity();
     constexpr double nan = std::numeric_limits<double>::quiet_NaN();
@@ -425,5 +547,7 @@ int main() {
     translated_sphere_contacts();
     randomized();
     failures();
+    velocity_cancellation();
+    static_scale_isolation();
     std::cout << checks << " normal impulse checks passed\n";
 }
