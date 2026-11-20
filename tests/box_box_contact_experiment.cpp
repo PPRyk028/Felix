@@ -38,7 +38,11 @@ void check(bool ok, std::string_view message) {
     }
 }
 
-constexpr double component(Vec3 v, std::size_t index) {
+constexpr double component(const Vec3& v, std::size_t index) {
+    return index == 0 ? v.x : index == 1 ? v.y : v.z;
+}
+
+constexpr double& component(Vec3& v, std::size_t index) {
     return index == 0 ? v.x : index == 1 ? v.y : v.z;
 }
 
@@ -136,24 +140,29 @@ Axis sat(Vec3 half_a, Vec3 half_b, const Transform& b_to_a) {
     return best;
 }
 
+struct Vertex {
+    Vec3 ref{};
+    Vec3 incident{};
+};
+
 struct Polygon {
     // A convex quad gains at most one vertex per halfspace (4 + 5 = 9).
     // Extra space and checked writes also cover numerical degeneracies.
     static constexpr std::size_t capacity = 16;
-    std::array<Vec3, capacity> vertices{};
+    std::array<Vertex, capacity> vertices{};
     std::size_t count = 0;
 
-    bool append(Vec3 point, double tolerance) {
-        if (!finite(point)) {
+    bool append(Vertex vertex, double tolerance) {
+        if (!finite(vertex.ref) || !finite(vertex.incident)) {
             return false;
         }
-        if (count != 0 && magnitude(point - vertices[count - 1]) <= tolerance) {
+        if (count != 0 && magnitude(vertex.ref - vertices[count - 1].ref) <= tolerance) {
             return true;
         }
         if (count == vertices.size()) {
             return false;
         }
-        vertices[count++] = point;
+        vertices[count++] = vertex;
         return true;
     }
 };
@@ -163,19 +172,26 @@ bool clip(Polygon& polygon, std::size_t axis, double sign, double limit, double 
         return true;
     }
     Polygon output;
-    Vec3 previous = polygon.vertices[polygon.count - 1];
-    double old_distance = sign * component(previous, axis) - limit;
+    Vertex previous = polygon.vertices[polygon.count - 1];
+    double old_distance = sign * component(previous.ref, axis) - limit;
     for (std::size_t index = 0; index < polygon.count; ++index) {
-        const Vec3 current = polygon.vertices[index];
-        const double distance = sign * component(current, axis) - limit;
+        const Vertex current = polygon.vertices[index];
+        const double distance = sign * component(current.ref, axis) - limit;
         if (!std::isfinite(old_distance) || !std::isfinite(distance)) {
             return false;
         }
         if ((old_distance < 0 && distance > 0) || (old_distance > 0 && distance < 0)) {
             const double scale = std::max(std::abs(old_distance), std::abs(distance));
             const double from = std::abs(old_distance) / scale, to = std::abs(distance) / scale;
-            const double fraction = from / (from + to);
-            if (!output.append((1.0 - fraction) * previous + fraction * current, tolerance)) {
+            const double total = from + to;
+            const double weight_previous = to / total, weight_current = from / total;
+            Vertex clipped{weight_previous * previous.ref + weight_current * current.ref,
+                           weight_previous * previous.incident + weight_current * current.incident};
+            // On a strictly straddling edge, the clipped coordinate on the
+            // active plane is exact by definition, avoiding global-scale error
+            // on thin reference dimensions without clamping outside points.
+            component(clipped.ref, axis) = sign * limit;
+            if (!output.append(clipped, tolerance)) {
                 return false;
             }
         }
@@ -186,7 +202,7 @@ bool clip(Polygon& polygon, std::size_t axis, double sign, double limit, double 
         old_distance = distance;
     }
     if (output.count > 1 &&
-        magnitude(output.vertices[0] - output.vertices[output.count - 1]) <= tolerance) {
+        magnitude(output.vertices[0].ref - output.vertices[output.count - 1].ref) <= tolerance) {
         --output.count;
     }
     polygon = output;
@@ -219,14 +235,15 @@ Result contacts(const Box& a, const Box& b, const Transform& b_to_a) {
         return result;
     }
     const bool reference_a = result.axis.feature == Feature::FaceA;
-    const Transform a_to_b = inverse(b_to_a);
-    const Transform incident_to_ref = reference_a ? b_to_a : a_to_b;
-    const Transform ref_to_incident = reference_a ? a_to_b : b_to_a;
+    const Transform incident_to_ref = reference_a ? b_to_a : inverse(b_to_a);
+    if (!finite(incident_to_ref.translation)) {
+        return {};
+    }
     const Vec3 ref_half = reference_a ? half_a : half_b;
     const Vec3 incident_half = reference_a ? half_b : half_a;
     const std::size_t face = result.axis.face;
     const Vec3 ref_direction = reference_a ? result.axis.normal :
-                                           transform_direction(a_to_b, -result.axis.normal);
+                                           transform_direction(incident_to_ref, -result.axis.normal);
     const double ref_sign = component(ref_direction, face) < 0 ? -1.0 : 1.0;
     const Vec3 ref_normal = ref_sign * basis[face];
     const double ref_extent = component(ref_half, face);
@@ -249,7 +266,7 @@ Result contacts(const Box& a, const Box& b, const Transform& b_to_a) {
     Polygon polygon;
     for (Vec3 local : {center - side_u - side_v, center + side_u - side_v,
                        center + side_u + side_v, center - side_u + side_v}) {
-        if (!polygon.append(transform_point(incident_to_ref, local), tolerance)) {
+        if (!polygon.append({transform_point(incident_to_ref, local), local}, tolerance)) {
             return {};
         }
     }
@@ -264,11 +281,16 @@ Result contacts(const Box& a, const Box& b, const Transform& b_to_a) {
         return {};
     }
     for (std::size_t index = 0; index < polygon.count; ++index) {
-        const Vec3 incident = polygon.vertices[index];
-        const double gap = ref_sign * component(incident, face) - ref_extent;
-        const Vec3 ref = incident - gap * ref_normal;
-        const Vec3 local_incident = transform_point(ref_to_incident, incident);
-        if (gap > tolerance || !on_face(ref, ref_half, face, ref_sign * ref_extent) ||
+        const Vertex& vertex = polygon.vertices[index];
+        const double gap = ref_sign * component(vertex.ref, face) - ref_extent;
+        Vec3 ref = vertex.ref;
+        // Orthogonal projection onto the reference face plane sets the normal
+        // component directly instead of subtracting gap * ref_normal, avoiding
+        // cancellation on thin reference faces.
+        component(ref, face) = ref_sign * ref_extent;
+        const Vec3 local_incident = vertex.incident;
+        if (!std::isfinite(gap) || gap > tolerance ||
+            !on_face(ref, ref_half, face, ref_sign * ref_extent) ||
             !on_face(local_incident, incident_half, incident_face, incident_plane)) {
             return {};
         }
@@ -382,7 +404,7 @@ void clipping_boundaries() {
     Polygon polygon;
     constexpr double tolerance = roundoff;
     for (Vec3 point : {Vec3{0, 0, 0}, Vec3{1, 0, 0}, Vec3{1, 1, 0}, Vec3{0, 1, 0}}) {
-        check(polygon.append(point, tolerance), "Boundary fixture append");
+        check(polygon.append({point, point}, tolerance), "Boundary fixture append");
     }
     check(clip(polygon, 0, 1, 1, tolerance) && polygon.count == 4, "Plane coincident with edge keeps quad");
     check(clip(polygon, 0, 1, 0, tolerance) && polygon.count == 2, "On-plane vertices retained once");
@@ -390,30 +412,47 @@ void clipping_boundaries() {
 
     Polygon short_edge;
     for (Vec3 point : {Vec3{0, 0, 0}, Vec3{roundoff / 2, 0, 0}, Vec3{1, 0, 0}, Vec3{0, 1, 0}}) {
-        check(short_edge.append(point, tolerance), "Near-coincident fixture append");
+        check(short_edge.append({point, point}, tolerance), "Near-coincident fixture append");
     }
     check(short_edge.count == 3 && clip(short_edge, 0, 1, 1e-10, tolerance) &&
           short_edge.count == 4, "Deduplicate roundoff but preserve a very short resolved edge");
+
+    Polygon thin_dual;
+    constexpr double thin = 1e-10;
+    for (Vec3 ref_corner : {Vec3{-1, 1, -1}, Vec3{1, 1, -1}, Vec3{1, 1, 1}, Vec3{-1, 1, 1}}) {
+        check(thin_dual.append({ref_corner, {ref_corner.x, -thin, ref_corner.z}}, tolerance),
+              "Dual-coordinate thin fixture append");
+    }
+    check(clip(thin_dual, 2, 1, thin, tolerance) && clip(thin_dual, 2, -1, thin, tolerance) &&
+          thin_dual.count == 4, "Dual-coordinate clipping preserves thin tangential strip");
+    for (std::size_t index = 0; index < thin_dual.count; ++index) {
+        const Vertex& v = thin_dual.vertices[index];
+        check(std::abs(std::abs(v.ref.z) - thin) <= roundoff * thin &&
+              std::abs(v.incident.y + thin) <= roundoff * thin,
+              "Clipped ref plane and incident thin coordinate stay within per-axis roundoff");
+    }
 
     Polygon octagon;
     for (std::size_t index = 0; index < 8; ++index) {
         const double angle = static_cast<double>(index) * std::acos(-1.0) / 4.0;
         const double x = std::cos(angle);
-        check(octagon.append({x, std::sin(angle), x}, tolerance), "Tilted octagon fixture");
+        const Vec3 point{x, std::sin(angle), x};
+        check(octagon.append({point, point}, tolerance), "Tilted octagon fixture");
     }
     check(clip(octagon, 2, 1, 0.9, tolerance) && octagon.count == 9,
           "Depth clipping can replace one vertex with two intersections");
     for (std::size_t index = 0; index < octagon.count; ++index) {
-        const auto point = octagon.vertices[index];
+        const auto point = octagon.vertices[index].ref;
         check(near(point.z, point.x) && point.z <= 0.9 + tolerance, "Clip preserves original polygon plane");
     }
 
     Polygon full;
     for (std::size_t index = 0; index < full.vertices.size(); ++index) {
         const double angle = static_cast<double>(index) * std::acos(-1.0) / 8.0;
-        check(full.append({std::cos(angle), std::sin(angle), 0}, tolerance), "Fill scratch capacity");
+        const Vec3 point{std::cos(angle), std::sin(angle), 0};
+        check(full.append({point, point}, tolerance), "Fill scratch capacity");
     }
-    check(!full.append({2, 2, 0}, tolerance) &&
+    check(!full.append({{2, 2, 0}, {2, 2, 0}}, tolerance) &&
           !clip(full, 0, 1, 0.99, tolerance), "Both append and clipping refuse capacity overflow");
 }
 
@@ -581,6 +620,198 @@ void randomized_geometry() {
         const auto reversed = relative_transform(edge_world, world_a);
         verify_sat(thin_b, thin_a, reversed, contacts(thin_b, thin_a, reversed), Feature::Edge);
     }
+}
+
+void thin_box_examples() {
+    const Quat yaw = rotation(basis[1], 0.7);
+    const Transform world_a{{15.0, -23.0, 41.0}, rotation({1, -2, 3}, 0.85)};
+
+    const auto check_thin_pair = [&](const Box& a, const Box& b, const Transform& pose,
+                                     Feature expected, Feature swapped_expected,
+                                     std::size_t expected_count) {
+        const double pose_scale = geometry_scale(a.half_extents(), b.half_extents(), pose);
+        const Result original = contacts(a, b, pose);
+        verify_sat(a, b, pose, original, expected);
+        if (expected_count != 0) {
+            check(original.count == expected_count, "Expected thin-box clipped contact count");
+        }
+        const Transform world_b = world_a * pose;
+        const Transform forward = relative_transform(world_a, world_b);
+        const Transform reverse = relative_transform(world_b, world_a);
+        const Result moved = contacts(a, b, forward);
+        const Result swapped = contacts(b, a, reverse);
+        verify_sat(a, b, forward, moved, expected);
+        verify_sat(b, a, reverse, swapped, swapped_expected);
+        if (expected == Feature::FaceA || expected == Feature::FaceB) {
+            const double world_scale = std::max({pose_scale, magnitude(world_a.translation),
+                                                 magnitude(world_b.translation)});
+            compare_world_contacts(original, moved, world_a, world_b, world_scale, false);
+            compare_world_contacts(original, swapped, world_a, world_b, world_scale, true);
+        }
+    };
+
+    for (double thin : {1e-4, 1e-6, 1e-10}) {
+        // 1. Thin incident box along contact normal (previously failed round-trip ref_to_incident).
+        check_thin_pair(Box{{1.0, 1.0, 1.0}}, Box{{1.0, thin, 1.0}},
+                        {{0.1, 1.0 + 0.5 * thin, -0.2}, yaw}, Feature::FaceA, Feature::FaceA, 8);
+        // 2. Thin reference box along contact normal with deep overlap (previously cancelled ref_normal).
+        check_thin_pair(Box{{1.0, thin, 1.0}}, Box{{1.0, 1.0, 1.0}},
+                        {{0.1, 0.5, -0.2}, yaw}, Feature::FaceA, Feature::FaceA, 8);
+        // 3. Thin reference box along tangential axis clipped by rotated thick incident box.
+        check_thin_pair(Box{{1.0, 1.0, thin}}, Box{{1.0, 1.0, 1.0}},
+                        {{0.1, 1.9, 0.0}, yaw}, Feature::FaceA, Feature::FaceA, 4);
+        // 4. Thin incident box along tangential axis resting on thick reference box.
+        check_thin_pair(Box{{1.0, 1.0, 1.0}}, Box{{1.0, 1.0, thin}},
+                        {{0.1, 1.9, 0.0}, yaw}, Feature::FaceA, Feature::FaceA, 4);
+        // 5. Crossed thin blades: simultaneously thin reference tangential and thin incident tangential.
+        check_thin_pair(Box{{1.0, 0.5, thin}}, Box{{thin, 0.5, 1.0}},
+                        {{0.0, 0.9, 0.0}, yaw}, Feature::FaceA, Feature::FaceA, 4);
+        // 6. Both thin plates overlapping along their thin normal.
+        check_thin_pair(Box{{1.0, thin, 1.0}}, Box{{1.0, thin, 1.0}},
+                        {{0.1, thin, -0.2}, yaw}, Feature::FaceA, Feature::FaceA, 8);
+        // 7. Strict FaceB winner (thin B as reference, thick A as incident) and swapped FaceA.
+        const Transform tilted{{0.0, 1.0 + 0.5 * thin, 0.0}, rotation({1, 0, 1}, 0.05) * yaw};
+        const Box thick{{0.3, 1.0, 0.3}}, plate{{1.0, thin, 1.0}};
+        const auto oracle = vertex_oracle(thick.half_extents(), plate.half_extents(), tilted);
+        check(oracle.faces_b < 0 && oracle.faces_b > oracle.faces_a + roundoff &&
+              oracle.faces_b > oracle.edges + roundoff, "Oracle certifies strict thin FaceB winner");
+        check_thin_pair(thick, plate, tilted, Feature::FaceB, Feature::FaceA, 0);
+        // 8. Strict FaceA winner (thin A as reference, thick B tilted) and swapped FaceB.
+        check_thin_pair(plate, thick, inverse(tilted), Feature::FaceA, Feature::FaceB, 0);
+    }
+
+    // Extreme physical scales with high aspect ratio.
+    for (double scale : {1e-80, 1.0, 1e80}) {
+        const Box slab{scale * Vec3{1.0, 1e-8, 1.0}};
+        const Box blade{scale * Vec3{1.0, 1.0, 1e-8}};
+        const Box cube{scale * Vec3{1.0, 1.0, 1.0}};
+        const Transform slab_pose{scale * Vec3{0.1, 0.5, -0.2}, yaw};
+        const Transform blade_pose{scale * Vec3{0.1, 1.9, 0.0}, yaw};
+        verify_sat(slab, cube, slab_pose, contacts(slab, cube, slab_pose), Feature::FaceA);
+        verify_sat(cube, slab, inverse(slab_pose), contacts(cube, slab, inverse(slab_pose)), Feature::FaceA);
+        verify_sat(blade, cube, blade_pose, contacts(blade, cube, blade_pose), Feature::FaceA);
+        verify_sat(cube, blade, inverse(blade_pose), contacts(cube, blade, inverse(blade_pose)), Feature::FaceA);
+    }
+
+    // Unresolvable sub-roundoff thin-box overlaps and gaps must remain Indeterminate,
+    // never fabricating contact points.
+    const Box unit{{1.0, 1.0, 1.0}};
+    const Box sub_roundoff_plate{{1.0, 1e-15, 1.0}};
+    verify_sat(unit, sub_roundoff_plate, {{0.0, 1.0 + 0.5e-15, 0.0}, yaw},
+               contacts(unit, sub_roundoff_plate, {{0.0, 1.0 + 0.5e-15, 0.0}, yaw}), Feature::Indeterminate);
+    const Box thin_blade{{1.0, 0.5, 1e-15}};
+    // Grazing along the thin tangential axis within roundoff: must not clamp or fabricate contacts.
+    verify_sat(thin_blade, unit, {{0.0, 1.4, 1.0 + 0.5e-15}, {}},
+               contacts(thin_blade, unit, {{0.0, 1.4, 1.0 + 0.5e-15}, {}}), Feature::Indeterminate);
+    verify_sat(thin_blade, unit, {{0.0, 1.4, 1.0 + 2e-15}, {}},
+               contacts(thin_blade, unit, {{0.0, 1.4, 1.0 + 2e-15}, {}}), Feature::Indeterminate);
+    verify_sat(thin_blade, unit, {{0.0, 1.4, 1.0 + 1e-10}, {}},
+               contacts(thin_blade, unit, {{0.0, 1.4, 1.0 + 1e-10}, {}}), Feature::Separated);
+}
+
+void randomized_thin_geometry() {
+    std::mt19937 random{0x43b71u};
+    std::uniform_real_distribution<double> sample{-1.0, 1.0};
+    std::uniform_real_distribution<double> log_thin{-10.0, -2.0};
+    std::size_t face_cases = 0, edge_cases = 0, separated_cases = 0;
+
+    for (std::size_t index = 0; index < 180; ++index) {
+        const double scale = std::array{1e-80, 1.0, 1e80}[index % 3];
+        Vec3 half_a{1.0, 1.0, 1.0}, half_b{1.0, 1.0, 1.0};
+        const double thin_a = std::pow(10.0, log_thin(random));
+        const double thin_b = std::pow(10.0, log_thin(random));
+        // Cycle through thin normal, thin tangential, and dual-thin configurations.
+        if (index % 4 == 0) {
+            half_b.y = thin_b; // Thin incident normal
+        } else if (index % 4 == 1) {
+            half_a.y = thin_a; // Thin reference normal
+        } else if (index % 4 == 2) {
+            half_a.z = thin_a; // Thin reference tangential
+        } else {
+            half_a.y = thin_a;
+            half_b.z = thin_b; // Both boxes thin on different axes
+        }
+        const Box a{scale * half_a}, b{scale * half_b};
+        const Transform world_a{scale * Vec3{2.0 * sample(random), 2.0 * sample(random), 2.0 * sample(random)},
+                                rotation({1.0 + 0.2 * sample(random), -2.0, 3.0}, sample(random))};
+        Transform pose{};
+        if (index % 5 == 0) {
+            // General 3D orientation & translation: classify independently via vertex_oracle.
+            Vec3 axis{sample(random), sample(random), sample(random)};
+            if (magnitude(axis) <= 1e-3) {
+                axis = {0.3, 1.0, -0.4};
+            }
+            pose = {scale * Vec3{0.6 * sample(random), 0.6 * sample(random), 0.6 * sample(random)},
+                    rotation(axis, 2.5 * sample(random))};
+        } else {
+            // Structured face-overlap / separation across thin dimensions.
+            const double yaw_angle = 0.9 * sample(random);
+            const double sum_y = a.half_extents().y + b.half_extents().y;
+            const bool separated = index % 6 == 0;
+            const double min_y = std::min(a.half_extents().y, b.half_extents().y);
+            const double dy = separated ? sum_y + 0.1 * scale : sum_y - 0.4 * min_y;
+            const double dx = 0.15 * scale * sample(random);
+            const double dz = (index % 4 == 2 ? 0.0 : 0.15 * scale * sample(random));
+            pose = {{dx, dy, dz}, rotation(basis[1], yaw_angle)};
+        }
+
+        const auto oracle = vertex_oracle(a.half_extents(), b.half_extents(), pose);
+        const double max_gap = std::max({oracle.faces_a, oracle.faces_b, oracle.edges});
+        const double pose_scale = geometry_scale(a.half_extents(), b.half_extents(), pose);
+        const double oracle_margin = 16.0 * roundoff * pose_scale;
+        const Result original = contacts(a, b, pose);
+        const Transform world_b = world_a * pose;
+        const Transform forward = relative_transform(world_a, world_b);
+        const Transform reverse = relative_transform(world_b, world_a);
+        const Result moved = contacts(a, b, forward);
+        const Result swapped = contacts(b, a, reverse);
+        const double world_scale = std::max({pose_scale, magnitude(world_a.translation),
+                                             magnitude(world_b.translation)});
+
+        if (max_gap > oracle_margin) {
+            ++separated_cases;
+            verify_sat(a, b, pose, original, Feature::Separated);
+            verify_sat(a, b, forward, moved, Feature::Separated);
+            verify_sat(b, a, reverse, swapped, Feature::Separated);
+        } else if (max_gap < -oracle_margin) {
+            const bool face_a_clear = oracle.faces_a > oracle.faces_b + oracle_margin &&
+                                      oracle.faces_a > oracle.edges + oracle_margin;
+            const bool face_b_clear = oracle.faces_b > oracle.faces_a + oracle_margin &&
+                                      oracle.faces_b > oracle.edges + oracle_margin;
+            // Pure-yaw pairs have cross(X_a, Z_b) collinear with Y, so edges tie faces_a/faces_b.
+            // SAT's documented priority selects FaceA for both (a, b) and (b, a).
+            const bool parallel_face_tie = std::abs(oracle.faces_a - max_gap) <= roundoff * pose_scale &&
+                                           std::abs(oracle.faces_b - max_gap) <= roundoff * pose_scale;
+            const bool edge_clear = oracle.edges > oracle.faces_a + oracle_margin &&
+                                    oracle.edges > oracle.faces_b + oracle_margin;
+            if (face_a_clear || face_b_clear || parallel_face_tie) {
+                ++face_cases;
+                const Feature expected = face_b_clear ? Feature::FaceB : Feature::FaceA;
+                const Feature swapped_expected = parallel_face_tie ? Feature::FaceA :
+                                                 (face_a_clear ? Feature::FaceB : Feature::FaceA);
+                verify_sat(a, b, pose, original, expected);
+                verify_sat(a, b, forward, moved, expected);
+                verify_sat(b, a, reverse, swapped, swapped_expected);
+                compare_world_contacts(original, moved, world_a, world_b, world_scale, false);
+                compare_world_contacts(original, swapped, world_a, world_b, world_scale, true);
+            } else if (edge_clear) {
+                ++edge_cases;
+                verify_sat(a, b, pose, original, Feature::Edge);
+                verify_sat(a, b, forward, moved, Feature::Edge);
+                verify_sat(b, a, reverse, swapped, Feature::Edge);
+            } else if (original.axis.feature == Feature::FaceA || original.axis.feature == Feature::FaceB) {
+                verify_geometry(a, b, pose, original);
+            }
+        } else {
+            if (original.axis.feature == Feature::FaceA || original.axis.feature == Feature::FaceB) {
+                verify_geometry(a, b, pose, original);
+            } else {
+                check(original.count == 0, "No fabricated contacts on indeterminate thin boundary");
+            }
+        }
+    }
+    check(face_cases >= 90 && separated_cases >= 20 && edge_cases > 0,
+          "Randomized thin geometry covered face, edge, and separated regimes");
 }
 
 using Pair = std::array<double, 2>;
@@ -756,7 +987,9 @@ void coupled_example(bool dynamic_a) {
 int main() {
     clipping_boundaries();
     geometry_examples();
+    thin_box_examples();
     randomized_geometry();
+    randomized_thin_geometry();
     coupled_example(false);
     coupled_example(true);
     std::cout << "box_box_contact_experiment: " << checks << " checks passed\n";
