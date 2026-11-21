@@ -8,6 +8,7 @@
 #include "physics/math/quat.h"
 #include "physics/math/transform.h"
 #include "physics/math/vec3.h"
+#include "physics/response/normal_impulse.h"
 
 #include <algorithm>
 #include <array>
@@ -61,6 +62,8 @@ struct Axis {
     Vec3 normal{};
     double gap = -infinity;
     std::size_t face = 0;
+    std::size_t edge_a = 0;
+    std::size_t edge_b = 0;
 };
 
 std::array<Vec3, 3> axes_in(const Transform& pose) {
@@ -92,7 +95,8 @@ Axis sat(Vec3 half_a, Vec3 half_b, const Transform& b_to_a) {
     double largest_gap = -infinity;
     double uncertain_edge_gap = -infinity;
     bool failed = false;
-    const auto consider = [&](Vec3 normal, Feature feature, std::size_t face, bool uncertain_edge = false) {
+    const auto consider = [&](Axis candidate, bool uncertain_edge = false) {
+        const Vec3 normal = candidate.normal;
         const double center = dot(b_to_a.translation, normal);
         const double gap = std::abs(center) - radius(half_a, basis, normal) - radius(half_b, axes_b, normal);
         if (!std::isfinite(gap)) {
@@ -105,27 +109,29 @@ Axis sat(Vec3 half_a, Vec3 half_b, const Transform& b_to_a) {
         } else if (best.feature == Feature::Indeterminate || gap - best.gap > tolerance) {
             // Only ties within projection roundoff prefer earlier axes:
             // A faces, B faces, then edges. A zero center projection keeps +axis.
-            best = {feature, center < 0.0 ? -normal : normal, gap, face};
+            candidate.normal = center < 0.0 ? -normal : normal;
+            candidate.gap = gap;
+            best = candidate;
         }
     };
     for (std::size_t index = 0; index < basis.size(); ++index) {
-        consider(basis[index], Feature::FaceA, index);
+        consider({Feature::FaceA, basis[index], -infinity, index});
     }
     for (std::size_t index = 0; index < axes_b.size(); ++index) {
-        consider(axes_b[index], Feature::FaceB, index);
+        consider({Feature::FaceB, axes_b[index], -infinity, index});
     }
-    for (Vec3 axis_a : basis) {
-        for (Vec3 axis_b : axes_b) {
+    for (std::size_t edge_a = 0; edge_a < basis.size(); ++edge_a) {
+        for (std::size_t edge_b = 0; edge_b < axes_b.size(); ++edge_b) {
             // Crossing with a canonical axis just permutes/signs components.
             // Scale before normalizing, even for subnormal nonzero components.
-            const Vec3 raw = cross(axis_a, axis_b);
+            const Vec3 raw = cross(basis[edge_a], axes_b[edge_b]);
             if (magnitude(raw) == 0.0) {
                 continue;
             }
             if (const auto unit = normalized(raw)) {
                 // Below the rotation's component error scale, the axis still
                 // tests separation but cannot decisively win feature selection.
-                consider(*unit, Feature::Edge, 0, magnitude(raw) <= roundoff);
+                consider({Feature::Edge, *unit, -infinity, 0, edge_a, edge_b}, magnitude(raw) <= roundoff);
             } else {
                 failed = true;
             }
@@ -228,9 +234,57 @@ struct Result {
     std::size_t count = 0;
 };
 
+Result edge_contact(Vec3 half_a, Vec3 half_b, const Transform& b_to_a, Axis axis) {
+    const auto support_center = [](Vec3 half, Vec3 direction, std::size_t edge) {
+        Vec3 center{direction.x < 0 ? -half.x : half.x, direction.y < 0 ? -half.y : half.y,
+                    direction.z < 0 ? -half.z : half.z};
+        component(center, edge) = 0.0;
+        return center;
+    };
+    Vec3 local_a = support_center(half_a, axis.normal, axis.edge_a);
+    Vec3 local_b = support_center(half_b, rotate(conjugate(b_to_a.rotation), -axis.normal), axis.edge_b);
+    const Vec3 direction_a = basis[axis.edge_a];
+    const Vec3 direction_b = transform_direction(b_to_a, basis[axis.edge_b]);
+    const Vec3 cross_ab = cross(direction_a, direction_b);
+    const double denominator = length_squared(cross_ab);
+    if (!std::isfinite(denominator) || denominator <= roundoff * roundoff) {
+        return {};
+    }
+    const Vec3 offset = transform_point(b_to_a, local_b) - local_a;
+    // Triple products give da·r - (da·db)(db·r) and (da·db)(da·r) - db·r
+    // without subtracting nearly equal longitudinal projections.
+    const double parameter_a = dot(cross(offset, direction_b), cross_ab) / denominator;
+    const double parameter_b = dot(cross(offset, direction_a), cross_ab) / denominator;
+    const double extent_a = component(half_a, axis.edge_a), extent_b = component(half_b, axis.edge_b);
+    if (!std::isfinite(parameter_a) || !std::isfinite(parameter_b) ||
+        std::abs(parameter_a) - extent_a > roundoff * extent_a ||
+        std::abs(parameter_b) - extent_b > roundoff * extent_b) {
+        return {};
+    }
+    component(local_a, axis.edge_a) = parameter_a;
+    component(local_b, axis.edge_b) = parameter_b;
+    const Vec3 difference = transform_point(b_to_a, local_b) - local_a;
+    const double gap = dot(difference, axis.normal);
+    const Vec3 residual = difference - gap * axis.normal;
+    const double tolerance = roundoff * geometry_scale(half_a, half_b, b_to_a);
+    if (!finite(local_a) || !finite(local_b) || !finite(difference) ||
+        !std::isfinite(gap) || !finite(residual) || gap > tolerance ||
+        std::abs(gap - axis.gap) > tolerance || magnitude(residual) > tolerance) {
+        return {};
+    }
+    Result result{axis};
+    result.points[0] = {local_a, local_b, gap};
+    result.count = 1;
+    return result;
+}
+
 Result contacts(const Box& a, const Box& b, const Transform& b_to_a) {
     const Vec3 half_a = a.half_extents(), half_b = b.half_extents();
-    Result result{sat(half_a, half_b, b_to_a)};
+    const Axis axis = sat(half_a, half_b, b_to_a);
+    if (axis.feature == Feature::Edge) {
+        return edge_contact(half_a, half_b, b_to_a, axis);
+    }
+    Result result{axis};
     if (result.axis.feature != Feature::FaceA && result.axis.feature != Feature::FaceB) {
         return result;
     }
@@ -304,6 +358,93 @@ Result contacts(const Box& a, const Box& b, const Transform& b_to_a) {
         result.points[result.count++] = contact;
     }
     return result;
+}
+
+using PlanePoint = std::array<double, 2>;
+
+double triangle_twice_area(PlanePoint first, PlanePoint second, PlanePoint third) {
+    return std::abs((second[0] - first[0]) * (third[1] - first[1]) -
+                    (second[1] - first[1]) * (third[0] - first[0]));
+}
+
+Result reduce_face_manifold(const Result& full) {
+    const bool reference_a = full.axis.feature == Feature::FaceA;
+    if ((!reference_a && full.axis.feature != Feature::FaceB) || full.count <= 4) {
+        return full;
+    }
+    const std::size_t tangent = (full.axis.face + 1) % 3;
+    const std::size_t bitangent = (full.axis.face + 2) % 3;
+    const auto reference_point = [&](std::size_t index) {
+        const auto& point = full.points[index];
+        return reference_a ? point.local_point_a : point.local_point_b;
+    };
+    std::array<std::size_t, 4> selected{};
+    for (std::size_t index = 1; index < full.count; ++index) {
+        if (full.points[index].separation < full.points[selected[0]].separation) {
+            selected[0] = index;
+        }
+    }
+    const auto collect = [&](std::size_t count) {
+        auto indices = selected;
+        std::sort(indices.begin(), indices.begin() + count);
+        Result result{full.axis};
+        for (std::size_t index = 0; index < count; ++index) {
+            result.points[index] = full.points[indices[index]];
+        }
+        result.count = count;
+        return result;
+    };
+    const Vec3 origin = reference_point(selected[0]);
+    std::array<PlanePoint, Polygon::capacity> planar{};
+    double span = 0;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        const Vec3 point = reference_point(index);
+        planar[index] = {component(point, tangent) - component(origin, tangent),
+                         component(point, bitangent) - component(origin, bitangent)};
+        span = std::max({span, std::abs(planar[index][0]), std::abs(planar[index][1])});
+    }
+    if (!std::isfinite(span) || span == 0.0) {
+        return collect(1);
+    }
+    double farthest = 0;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        auto& point = planar[index];
+        point[0] /= span;
+        point[1] /= span;
+        const double distance = point[0] * point[0] + point[1] * point[1];
+        if (distance > farthest) {
+            farthest = distance;
+            selected[1] = index;
+        }
+    }
+    double area = 0;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        const double candidate = triangle_twice_area({}, planar[selected[1]], planar[index]);
+        if (candidate > area) {
+            area = candidate;
+            selected[2] = index;
+        }
+    }
+    if (area <= roundoff) {
+        return collect(2);
+    }
+    std::sort(selected.begin(), selected.begin() + 3);
+    const std::size_t first = selected[0], second = selected[1], third = selected[2];
+    double expansion = 0;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        if (index == first || index == second || index == third) {
+            continue;
+        }
+        const double candidate = index < first || index > third ?
+            triangle_twice_area(planar[third], planar[first], planar[index]) :
+            index < second ? triangle_twice_area(planar[first], planar[second], planar[index]) :
+                             triangle_twice_area(planar[second], planar[third], planar[index]);
+        if (candidate > expansion) {
+            expansion = candidate;
+            selected[3] = index;
+        }
+    }
+    return collect(expansion <= roundoff ? 3 : 4);
 }
 
 struct Projection {
@@ -393,8 +534,11 @@ void verify_sat(const Box& a, const Box& b, const Transform& pose,
     } else if (expected != Feature::Indeterminate) {
         check(gap < 0 && near(result.axis.gap, gap, scale), "Normalized depth matches corner projection");
     }
-    if (expected == Feature::FaceA || expected == Feature::FaceB) {
+    if (expected == Feature::FaceA || expected == Feature::FaceB || expected == Feature::Edge) {
         verify_geometry(a, b, pose, result);
+        if (expected == Feature::Edge) {
+            check(result.count == 1, "Edge feature generates exactly one contact");
+        }
     } else {
         check(result.count == 0, "No fabricated contacts for other statuses");
     }
@@ -577,9 +721,12 @@ void compare_world_contacts(const Result& original, const Result& moved,
     }
 }
 
+bool verify_sample_reduction(const Box& a, const Box& b, const Transform& pose, const Result& full);
+
 void randomized_geometry() {
     std::mt19937 random{0x43b};
     std::uniform_real_distribution<double> sample{-1, 1};
+    std::size_t reductions = 0;
     for (int index = 0; index < 48; ++index) {
         const double scale = std::array{1e-80, 1.0, 1e80}[index % 3];
         const auto draw_half = [&] {
@@ -602,6 +749,7 @@ void randomized_geometry() {
         verify_sat(a, b, forward, moved, expected);
         verify_sat(b, a, reverse, swapped, expected);
         if (!separated) {
+            reductions += verify_sample_reduction(a, b, pose, original);
             compare_world_contacts(original, moved, world_a, world_b, scale, false);
             compare_world_contacts(original, swapped, world_a, world_b, scale, true);
         }
@@ -616,10 +764,17 @@ void randomized_geometry() {
         const auto oracle = vertex_oracle(thin_a.half_extents(), thin_b.half_extents(), edge_pose);
         check(oracle.edges < 0 && oracle.edges > std::max(oracle.faces_a, oracle.faces_b) + 0.05 * scale,
               "Oracle certifies a strict edge minimum");
-        verify_sat(thin_a, thin_b, edge_pose, contacts(thin_a, thin_b, edge_pose), Feature::Edge);
+        const auto edge_original = contacts(thin_a, thin_b, edge);
+        const auto edge_moved = contacts(thin_a, thin_b, edge_pose);
+        verify_sat(thin_a, thin_b, edge_pose, edge_moved, Feature::Edge);
         const auto reversed = relative_transform(edge_world, world_a);
-        verify_sat(thin_b, thin_a, reversed, contacts(thin_b, thin_a, reversed), Feature::Edge);
+        const auto edge_swapped = contacts(thin_b, thin_a, reversed);
+        verify_sat(thin_b, thin_a, reversed, edge_swapped, Feature::Edge);
+        compare_world_contacts(edge_original, edge_moved, world_a, edge_world, scale, false);
+        compare_world_contacts(edge_original, edge_swapped, world_a, edge_world, scale, true);
     }
+    check(reductions > 0, "Random regular geometry exercises face reduction");
+    std::cout << "Random regular face reductions: " << reductions << '\n';
 }
 
 void thin_box_examples() {
@@ -713,7 +868,7 @@ void randomized_thin_geometry() {
     std::mt19937 random{0x43b71u};
     std::uniform_real_distribution<double> sample{-1.0, 1.0};
     std::uniform_real_distribution<double> log_thin{-10.0, -2.0};
-    std::size_t face_cases = 0, edge_cases = 0, separated_cases = 0;
+    std::size_t face_cases = 0, edge_cases = 0, separated_cases = 0, reductions = 0;
 
     for (std::size_t index = 0; index < 180; ++index) {
         const double scale = std::array{1e-80, 1.0, 1e80}[index % 3];
@@ -792,6 +947,7 @@ void randomized_thin_geometry() {
                 verify_sat(a, b, pose, original, expected);
                 verify_sat(a, b, forward, moved, expected);
                 verify_sat(b, a, reverse, swapped, swapped_expected);
+                reductions += verify_sample_reduction(a, b, pose, original);
                 compare_world_contacts(original, moved, world_a, world_b, world_scale, false);
                 compare_world_contacts(original, swapped, world_a, world_b, world_scale, true);
             } else if (edge_clear) {
@@ -799,6 +955,8 @@ void randomized_thin_geometry() {
                 verify_sat(a, b, pose, original, Feature::Edge);
                 verify_sat(a, b, forward, moved, Feature::Edge);
                 verify_sat(b, a, reverse, swapped, Feature::Edge);
+                compare_world_contacts(original, moved, world_a, world_b, world_scale, false);
+                compare_world_contacts(original, swapped, world_a, world_b, world_scale, true);
             } else if (original.axis.feature == Feature::FaceA || original.axis.feature == Feature::FaceB) {
                 verify_geometry(a, b, pose, original);
             }
@@ -812,6 +970,236 @@ void randomized_thin_geometry() {
     }
     check(face_cases >= 90 && separated_cases >= 20 && edge_cases > 0,
           "Randomized thin geometry covered face, edge, and separated regimes");
+    check(reductions > 0, "Random thin geometry exercises face reduction");
+    std::cout << "Random thin face reductions: " << reductions << '\n';
+}
+
+struct CrossedRods {
+    Box shape;
+    Transform world_a, world_b;
+    Vec3 anchor_a, anchor_b;
+    double depth;
+};
+
+CrossedRods crossed_rods(double angle, double thickness, double scale) {
+    const double quarter_pi = std::acos(-1.0) / 4.0;
+    // Roll the faces away from the cross direction so orthogonal long axes
+    // do not tie the edge axis with a face normal.
+    const Quat roll_a = rotation(basis[0], quarter_pi);
+    const Quat roll_b = rotation(basis[0], -quarter_pi);
+    const Quat turn = rotation(basis[2], angle);
+    const Vec3 anchor_a = scale * Vec3{0.17, thickness, thickness};
+    const Vec3 anchor_b = scale * Vec3{-0.23, thickness, -thickness};
+    const double depth = 0.02 * std::min(angle, thickness) * scale;
+    const Quat orientation_b = turn * roll_b;
+    return {Box{scale * Vec3{1, thickness, thickness}}, {{}, roll_a},
+            {rotate(roll_a, anchor_a) - rotate(orientation_b, anchor_b) - depth * basis[2], orientation_b},
+            anchor_a, anchor_b, depth};
+}
+
+void edge_contact_examples() {
+    const auto verify = [](const CrossedRods& rods, double scale, bool world_checks) {
+        const auto pose = relative_transform(rods.world_a, rods.world_b);
+        const auto result = contacts(rods.shape, rods.shape, pose);
+        verify_sat(rods.shape, rods.shape, pose, result, Feature::Edge);
+        check(result.axis.edge_a == 0 && result.axis.edge_b == 0, "Both supporting edges follow the rods");
+        check(near(result.points[0].separation, -rods.depth, scale), "Analytical edge depth");
+        if (world_checks) {
+            check(near(result.points[0].local_point_a, rods.anchor_a, scale) &&
+                  near(result.points[0].local_point_b, rods.anchor_b, scale), "Analytical finite edge anchors");
+            const Transform common{scale * Vec3{0.1, -0.3, 0.2}, rotation({1, 2, 3}, 0.45)};
+            const auto moved_a = common * rods.world_a, moved_b = common * rods.world_b;
+            const auto forward = relative_transform(moved_a, moved_b);
+            const auto reverse = relative_transform(moved_b, moved_a);
+            const auto moved = contacts(rods.shape, rods.shape, forward);
+            const auto swapped = contacts(rods.shape, rods.shape, reverse);
+            verify_sat(rods.shape, rods.shape, forward, moved, Feature::Edge);
+            verify_sat(rods.shape, rods.shape, reverse, swapped, Feature::Edge);
+            compare_world_contacts(result, moved, moved_a, moved_b, scale, false);
+            compare_world_contacts(result, swapped, moved_a, moved_b, scale, true);
+        }
+    };
+    verify(crossed_rods(std::acos(-1.0) / 2, 0.2, 1), 1, true);
+    for (double thickness : {1e-4, 1e-6, 1e-10}) {
+        for (double scale : {1e-80, 1.0, 1e80, 1e-120, 1e120}) {
+            verify(crossed_rods(0.73, thickness, scale), scale, true);
+        }
+    }
+    for (double angle : {1e-3, 1e-6}) {
+        // Small angles amplify pose rounding along the edges. Check the
+        // reconstructed geometry and depth without demanding exact parameters.
+        verify(crossed_rods(angle, 0.2, 1), 1, false);
+    }
+    const auto tiny = crossed_rods(1e-15, 0.2, 1);
+    const auto pose = relative_transform(tiny.world_a, tiny.world_b);
+    verify_sat(tiny.shape, tiny.shape, pose, contacts(tiny.shape, tiny.shape, pose), Feature::Indeterminate);
+    const Axis unresolved{Feature::Edge, rotate(conjugate(tiny.world_a.rotation), basis[2]), -tiny.depth};
+    const auto refused = edge_contact(tiny.shape.half_extents(), tiny.shape.half_extents(), pose, unresolved);
+    check(refused.axis.feature == Feature::Indeterminate && refused.count == 0,
+          "Near-parallel edge reconstruction does not fabricate anchors");
+
+    const auto orthogonal = crossed_rods(std::acos(-1.0) / 2, 0.2, 1);
+    auto displaced = relative_transform(orthogonal.world_a, orthogonal.world_b);
+    const Axis edge = sat(orthogonal.shape.half_extents(), orthogonal.shape.half_extents(), displaced);
+    displaced.translation = displaced.translation + 2.0 * basis[0];
+    const auto outside = edge_contact(orthogonal.shape.half_extents(), orthogonal.shape.half_extents(), displaced, edge);
+    check(outside.axis.feature == Feature::Indeterminate && outside.count == 0,
+          "Infinite-line intersection outside a finite edge is rejected without clamping");
+}
+
+bool same_point(const ContactPoint& first, const ContactPoint& second) {
+    return magnitude(first.local_point_a - second.local_point_a) == 0 &&
+           magnitude(first.local_point_b - second.local_point_b) == 0 &&
+           first.separation == second.separation;
+}
+
+void verify_reduction(const Result& full, const Result& reduced) {
+    check(reduced.count > 0 && reduced.count <= 4, "Reduced face has at most four points");
+    std::size_t next = 0;
+    double deepest = infinity, retained = infinity;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        deepest = std::min(deepest, full.points[index].separation);
+        if (next < reduced.count && same_point(full.points[index], reduced.points[next])) {
+            retained = std::min(retained, reduced.points[next++].separation);
+        }
+    }
+    check(next == reduced.count && deepest == retained, "Exact ordered subset retains a deepest point");
+}
+
+bool verify_sample_reduction(const Box& a, const Box& b, const Transform& pose, const Result& full) {
+    if (full.count <= 4) {
+        return false;
+    }
+    const auto reduced = reduce_face_manifold(full);
+    verify_reduction(full, reduced);
+    verify_geometry(a, b, pose, reduced);
+    return true;
+}
+
+double patch_area(const Result& result, double scale) {
+    const auto point = [&](std::size_t index) {
+        return result.axis.feature == Feature::FaceA ? result.points[index].local_point_a :
+                                                     result.points[index].local_point_b;
+    };
+    Vec3 area{};
+    for (std::size_t index = 1; index + 1 < result.count; ++index) {
+        area = area + cross((point(index) - point(0)) / scale, (point(index + 1) - point(0)) / scale);
+    }
+    return 0.5 * length(area);
+}
+
+void manifold_reduction_examples() {
+    for (double scale : {1e-80, 1.0, 1e80}) {
+        const Box unit{scale * Vec3{0.5, 0.5, 0.5}};
+        const Transform pose{{0, 0.9 * scale, 0}, rotation(basis[1], std::acos(-1.0) / 4)};
+        auto full = contacts(unit, unit, pose);
+        check(full.count == 8, "Reduction receives the unclipped eight-point contact patch");
+        const auto reduced = reduce_face_manifold(full);
+        check(reduced.count == 4, "Octagon reduces to four points");
+        verify_reduction(full, reduced);
+        verify_geometry(unit, unit, pose, reduced);
+        const double corner = (std::sqrt(2.0) - 1.0) / 2.0;
+        check(near(patch_area(reduced, scale), 2 * (0.25 + corner * corner)), "Maximum inscribed square area");
+        for (std::size_t count = 1; count <= 4; ++count) {
+            full.count = count;
+            const auto passed = reduce_face_manifold(full);
+            check(passed.count == count, "Small face count is unchanged");
+            for (std::size_t index = 0; index < count; ++index) {
+                check(same_point(passed.points[index], full.points[index]), "Small face points are unchanged");
+            }
+        }
+    }
+    const auto rods = crossed_rods(0.73, 0.2, 1);
+    const auto edge = contacts(rods.shape, rods.shape, relative_transform(rods.world_a, rods.world_b));
+    const auto passed = reduce_face_manifold(edge);
+    check(passed.axis.feature == Feature::Edge && passed.count == 1 && same_point(edge.points[0], passed.points[0]),
+          "Edge result passes through unchanged");
+
+    Result line{{Feature::FaceA, basis[1], -1, 1}};
+    for (std::size_t index = 0; index < 5; ++index) {
+        const Vec3 point{static_cast<double>(index), 0, 0};
+        line.points[line.count++] = {point, point - basis[1], -1};
+    }
+    const auto endpoints = reduce_face_manifold(line);
+    check(endpoints.count == 2 && same_point(endpoints.points[0], line.points[0]) &&
+          same_point(endpoints.points[1], line.points[4]), "Collinear points reduce to endpoints");
+    Result triangle{{Feature::FaceA, basis[1], -1, 1}};
+    for (Vec3 point : {Vec3{}, Vec3{1, 0, 0}, Vec3{2, 0, 0}, Vec3{1, 0, 1}, Vec3{0, 0, 2}, Vec3{0, 0, 1}}) {
+        triangle.points[triangle.count++] = {point, point - basis[1], -1};
+    }
+    const auto corners = reduce_face_manifold(triangle);
+    verify_reduction(triangle, corners);
+    check(corners.count == 3 && near(patch_area(corners, 1), 2), "Redundant triangle midpoints are discarded");
+
+    const Box unit{{0.5, 0.5, 0.5}};
+    const Transform common{{1, -2, 3}, rotation({1, 2, 3}, 0.4)};
+    struct TiltedPatch { double height, tilt; std::size_t count; };
+    for (const auto& fixture : {TiltedPatch{0.997, 0.015, 5}, TiltedPatch{0.950, 0.015, 6},
+                                TiltedPatch{0.991, 0.015, 7}, TiltedPatch{0.952, 0.075, 8}}) {
+        const Transform pose{{-0.2, fixture.height, 0.15},
+                             rotation({1, 0, 0.7}, fixture.tilt) * rotation(basis[1], 0.55)};
+        const auto full = contacts(unit, unit, pose);
+        check(full.count == fixture.count && full.axis.feature == Feature::FaceB, "Asymmetric tilted patch size");
+        double deepest = 0;
+        for (std::size_t index = 0; index < full.count; ++index) {
+            deepest = std::min(deepest, full.points[index].separation);
+        }
+        std::size_t ties = 0;
+        for (std::size_t index = 0; index < full.count; ++index) {
+            ties += near(full.points[index].separation, deepest);
+        }
+        check(ties == 1, "Tilted patch has a unique deepest point");
+        const auto reduced = reduce_face_manifold(full);
+        check(reduced.count == 4 && patch_area(reduced, 1) > 0, "Tilted patch reduces to a nondegenerate quadrilateral");
+        verify_reduction(full, reduced);
+        verify_geometry(unit, unit, pose, reduced);
+        const Transform moved_b = common * pose;
+        const auto forward = relative_transform(common, moved_b);
+        const auto reverse = relative_transform(moved_b, common);
+        const auto moved = reduce_face_manifold(contacts(unit, unit, forward));
+        const auto swapped = reduce_face_manifold(contacts(unit, unit, reverse));
+        verify_geometry(unit, unit, forward, moved);
+        verify_geometry(unit, unit, reverse, swapped);
+        compare_world_contacts(reduced, moved, common, moved_b, 4, false);
+        compare_world_contacts(reduced, swapped, common, moved_b, 4, true);
+    }
+
+    // Exercise the nine-point capacity directly at the clipping/reduction
+    // boundary: shave one corner of a tilted octagon on a real incident face.
+    const Box reference{{1, 0.5, 1}}, incident{{2, 0.5, 2}};
+    const double tilt = 0.2;
+    const Transform pose{{0, 0.5 + 0.5 / std::cos(tilt) - 0.9 * std::tan(tilt), 0},
+                         rotation(basis[2], tilt)};
+    const Transform to_incident = inverse(pose);
+    Polygon polygon;
+    for (std::size_t index = 0; index < 8; ++index) {
+        const double angle = static_cast<double>(index) * std::acos(-1.0) / 4;
+        const double x = std::cos(angle);
+        const Vec3 point{x, 0.5 + (x - 0.9) * std::tan(tilt), std::sin(angle)};
+        check(polygon.append({point, transform_point(to_incident, point)}, roundoff), "Tilted incident patch");
+    }
+    check(clip(polygon, 1, 1, 0.5, roundoff) && polygon.count == 9, "Depth clipping produces nine inputs");
+    Result nine{{Feature::FaceA, basis[1], -1.9 * std::tan(tilt), 1}};
+    for (std::size_t index = 0; index < polygon.count; ++index) {
+        const auto& vertex = polygon.vertices[index];
+        nine.points[nine.count++] = {{vertex.ref.x, 0.5, vertex.ref.z}, vertex.incident, vertex.ref.y - 0.5};
+    }
+    const auto reduced_nine = reduce_face_manifold(nine);
+    check(reduced_nine.count == 4 && patch_area(reduced_nine, 1) > 0, "Nine-input patch retains area");
+    verify_reduction(nine, reduced_nine);
+    verify_geometry(reference, incident, pose, reduced_nine);
+    Result reversed_nine = nine;
+    reversed_nine.axis.feature = Feature::FaceB;
+    reversed_nine.axis.normal = transform_direction(to_incident, -basis[1]);
+    for (std::size_t index = 0; index < nine.count; ++index) {
+        reversed_nine.points[index].local_point_a = nine.points[index].local_point_b;
+        reversed_nine.points[index].local_point_b = nine.points[index].local_point_a;
+    }
+    const auto swapped_nine = reduce_face_manifold(reversed_nine);
+    verify_reduction(reversed_nine, swapped_nine);
+    verify_geometry(incident, reference, to_incident, swapped_nine);
+    compare_world_contacts(reduced_nine, swapped_nine, common, common * pose, 4, true);
+    std::cout << "Face reduction: 5–9 inputs, octagon area, pass-through and degenerate patches passed\n";
 }
 
 using Pair = std::array<double, 2>;
@@ -866,6 +1254,65 @@ Vec3 angular_momentum(const RigidBody& body) {
 double energy(const RigidBody& body) {
     return 0.5 * (dot(body.linear_velocity, momentum(body)) +
                   dot(body.angular_velocity, world_inertia(body) * body.angular_velocity));
+}
+
+void edge_impulse_example() {
+    using physics::response::NormalImpulseStatus;
+    using physics::response::apply_normal_contact_impulse;
+    const auto rods = crossed_rods(std::acos(-1.0) / 2, 0.2, 1);
+    const auto run = [&](bool dynamic_a, const Transform& common, bool swapped) {
+        const Transform pose_a = common * rods.world_a, pose_b = common * rods.world_b;
+        RigidBody a{.position = pose_a.translation, .orientation = pose_a.rotation};
+        RigidBody b{.position = pose_b.translation, .orientation = pose_b.rotation};
+        const Vec3 normal = transform_direction(common, basis[2]);
+        const auto mass = MassProperties::box(1, {2, 0.4, 0.4});
+        check(mass.has_value(), "Rod mass properties");
+        if (dynamic_a) {
+            a.mass_properties = *mass;
+        }
+        b.mass_properties = *mass;
+        b.linear_velocity = -normal;
+        const auto before_a = a, before_b = b;
+        const Transform relative = swapped ? relative_transform(pose_b, pose_a) : relative_transform(pose_a, pose_b);
+        const auto edge = contacts(rods.shape, rods.shape, relative);
+        verify_sat(rods.shape, rods.shape, relative, edge, Feature::Edge);
+        const ContactGeometry contact{edge.axis.normal, edge.points[0]};
+        const Vec3 query_normal = rotate(swapped ? b.orientation : a.orientation, contact.normal_a);
+        check(near(query_normal, swapped ? -normal : normal), "Generated edge impulse normal has the correct sign");
+        const auto result = swapped ? apply_normal_contact_impulse(b, a, contact) :
+                                      apply_normal_contact_impulse(a, b, contact);
+        // The transverse offsets are along the normal, so only the analytical
+        // long-axis lever arms contribute, via the transverse principal inertia.
+        constexpr double transverse_inertia = (4.0 + 0.16) / 12;
+        const double inverse_effective = 1 + 0.23 * 0.23 / transverse_inertia +
+                                         (dynamic_a ? 1 + 0.17 * 0.17 / transverse_inertia : 0.0);
+        check(result.status == NormalImpulseStatus::Applied && near(result.impulse, 1 / inverse_effective),
+              "Production impulse matches analytical edge effective mass");
+        check(near(swapped ? speed(b, a, contact.point, query_normal) : speed(a, b, contact.point, query_normal), 0),
+              "Production impulse removes closing edge speed");
+        check(near(energy(a) + energy(b) - energy(before_a) - energy(before_b), -0.5 * result.impulse),
+              "Edge response dissipates the exact inelastic work");
+        if (dynamic_a) {
+            check(near(momentum(a) + momentum(b), momentum(before_a) + momentum(before_b)) &&
+                  near(angular_momentum(a) + angular_momentum(b),
+                       angular_momentum(before_a) + angular_momentum(before_b)), "Edge response conserves momenta");
+        } else {
+            check(near(a.linear_velocity, before_a.linear_velocity) && near(a.angular_velocity, before_a.angular_velocity),
+                  "Static rod stays unchanged");
+        }
+        return std::array{a.linear_velocity, a.angular_velocity, b.linear_velocity, b.angular_velocity};
+    };
+    const Transform common{{1, -2, 3}, rotation({2, -1, 3}, 0.71)};
+    for (bool dynamic_a : {false, true}) {
+        const auto base = run(dynamic_a, {}, false);
+        const auto moved = run(dynamic_a, common, false);
+        const auto swapped = run(dynamic_a, common, true);
+        for (std::size_t index = 0; index < base.size(); ++index) {
+            check(near(moved[index], transform_direction(common, base[index])) && near(moved[index], swapped[index]),
+                  "Edge response velocities respect common transform and query order");
+        }
+    }
+    std::cout << "Production edge impulse: 6 static/dynamic, rotated and swapped cases passed\n";
 }
 
 void coupled_example(bool dynamic_a) {
@@ -990,6 +1437,9 @@ int main() {
     thin_box_examples();
     randomized_geometry();
     randomized_thin_geometry();
+    edge_contact_examples();
+    edge_impulse_example();
+    manifold_reduction_examples();
     coupled_example(false);
     coupled_example(true);
     std::cout << "box_box_contact_experiment: " << checks << " checks passed\n";
