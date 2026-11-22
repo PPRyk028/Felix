@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -251,8 +252,8 @@ Result edge_contact(Vec3 half_a, Vec3 half_b, const Transform& b_to_a, Axis axis
         return {};
     }
     const Vec3 offset = transform_point(b_to_a, local_b) - local_a;
-    // Triple products give da·r - (da·db)(db·r) and (da·db)(da·r) - db·r
-    // without subtracting nearly equal longitudinal projections.
+    // Triple products avoid cancellation between longitudinal projections.
+    // The skew-line solve still has intrinsic O(1 / sin(theta)) conditioning.
     const double parameter_a = dot(cross(offset, direction_b), cross_ab) / denominator;
     const double parameter_b = dot(cross(offset, direction_a), cross_ab) / denominator;
     const double extent_a = component(half_a, axis.edge_a), extent_b = component(half_b, axis.edge_b);
@@ -362,11 +363,6 @@ Result contacts(const Box& a, const Box& b, const Transform& b_to_a) {
 
 using PlanePoint = std::array<double, 2>;
 
-double triangle_twice_area(PlanePoint first, PlanePoint second, PlanePoint third) {
-    return std::abs((second[0] - first[0]) * (third[1] - first[1]) -
-                    (second[1] - first[1]) * (third[0] - first[0]));
-}
-
 Result reduce_face_manifold(const Result& full) {
     const bool reference_a = full.axis.feature == Feature::FaceA;
     if ((!reference_a && full.axis.feature != Feature::FaceB) || full.count <= 4) {
@@ -378,73 +374,123 @@ Result reduce_face_manifold(const Result& full) {
         const auto& point = full.points[index];
         return reference_a ? point.local_point_a : point.local_point_b;
     };
-    std::array<std::size_t, 4> selected{};
+    std::size_t deepest = 0;
     for (std::size_t index = 1; index < full.count; ++index) {
-        if (full.points[index].separation < full.points[selected[0]].separation) {
-            selected[0] = index;
+        if (full.points[index].separation < full.points[deepest].separation) {
+            deepest = index;
         }
     }
-    const auto collect = [&](std::size_t count) {
-        auto indices = selected;
-        std::sort(indices.begin(), indices.begin() + count);
+    const auto collect = [&](const auto& indices) {
         Result result{full.axis};
-        for (std::size_t index = 0; index < count; ++index) {
-            result.points[index] = full.points[indices[index]];
+        for (std::size_t index : indices) {
+            result.points[result.count++] = full.points[index];
         }
-        result.count = count;
         return result;
     };
-    const Vec3 origin = reference_point(selected[0]);
-    std::array<PlanePoint, Polygon::capacity> planar{};
-    double span = 0;
+    const Vec3 origin = reference_point(deepest);
+    std::array<PlanePoint, Polygon::capacity> offsets{};
+    double span_u = 0, span_v = 0, scale_u = 0, scale_v = 0;
     for (std::size_t index = 0; index < full.count; ++index) {
         const Vec3 point = reference_point(index);
-        planar[index] = {component(point, tangent) - component(origin, tangent),
-                         component(point, bitangent) - component(origin, bitangent)};
-        span = std::max({span, std::abs(planar[index][0]), std::abs(planar[index][1])});
+        const double u = component(point, tangent), v = component(point, bitangent);
+        auto& offset = offsets[index];
+        offset = {u - component(origin, tangent), v - component(origin, bitangent)};
+        span_u = std::max(span_u, std::abs(offset[0]));
+        span_v = std::max(span_v, std::abs(offset[1]));
+        scale_u = std::max(scale_u, std::abs(u));
+        scale_v = std::max(scale_v, std::abs(v));
     }
+    const double span = std::max(span_u, span_v);
     if (!std::isfinite(span) || span == 0.0) {
-        return collect(1);
+        return collect(std::array{deepest});
     }
+    if (span_u > 0 && span_v > 0) {
+        // A positive diagonal scaling multiplies all areas by the same factor.
+        std::array<PlanePoint, Polygon::capacity> planar{};
+        for (std::size_t index = 0; index < full.count; ++index) {
+            planar[index] = {offsets[index][0] / span_u, offsets[index][1] / span_v};
+        }
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        const double delta_u = eps * std::max(1.0, scale_u / span_u);
+        const double delta_v = eps * std::max(1.0, scale_v / span_v);
+        struct Area { double twice, error; };
+        const auto triangle = [&](std::size_t a, std::size_t b, std::size_t c) {
+            const double x1 = planar[b][0] - planar[a][0], y1 = planar[b][1] - planar[a][1];
+            const double x2 = planar[c][0] - planar[a][0], y2 = planar[c][1] - planar[a][1];
+            const double p = x1 * y2, q = y1 * x2;
+            // Propagate coordinate uncertainty through the determinant and its products.
+            return Area{std::abs(p - q), 16.0 * (delta_u * (std::abs(y1) + std::abs(y2)) +
+                delta_v * (std::abs(x1) + std::abs(x2)) + eps * (std::abs(p) + std::abs(q)))};
+        };
+        Area best_tri{-1, 0}, best_quad{-1, 0};
+        std::array<std::size_t, 3> tri_indices{};
+        std::array<std::size_t, 4> quad_indices{};
+        for (std::size_t j = 0; j < full.count; ++j) {
+            if (j == deepest) continue;
+            for (std::size_t k = j + 1; k < full.count; ++k) {
+                if (k == deepest) continue;
+                std::array tri{deepest, j, k};
+                std::sort(tri.begin(), tri.end());
+                const Area candidate = triangle(tri[0], tri[1], tri[2]);
+                if (candidate.twice > best_tri.twice) {
+                    best_tri = candidate;
+                    tri_indices = tri;
+                }
+                for (std::size_t l = k + 1; l < full.count; ++l) {
+                    if (l == deepest) continue;
+                    std::array quad{deepest, j, k, l};
+                    std::sort(quad.begin(), quad.end());
+                    const Area first = triangle(quad[0], quad[1], quad[2]);
+                    const Area second = triangle(quad[0], quad[2], quad[3]);
+                    const Area area{first.twice + second.twice, first.error + second.error};
+                    if (area.twice > best_quad.twice) {
+                        best_quad = area;
+                        quad_indices = quad;
+                    }
+                }
+            }
+        }
+        if (std::isfinite(best_quad.twice) && std::isfinite(best_quad.error) &&
+            best_quad.twice > best_quad.error) {
+            if (best_quad.twice - best_tri.twice > best_quad.error + best_tri.error) {
+                return collect(quad_indices);
+            }
+            return collect(tri_indices);
+        }
+    }
+    // Measure the 1D support span in the original aspect ratio.
+    PlanePoint direction{};
     double farthest = 0;
     for (std::size_t index = 0; index < full.count; ++index) {
-        auto& point = planar[index];
-        point[0] /= span;
-        point[1] /= span;
-        const double distance = point[0] * point[0] + point[1] * point[1];
+        auto& offset = offsets[index];
+        offset = {offset[0] / span, offset[1] / span};
+        const double distance = offset[0] * offset[0] + offset[1] * offset[1];
         if (distance > farthest) {
             farthest = distance;
-            selected[1] = index;
+            direction = offset;
         }
     }
-    double area = 0;
+    const double norm = std::sqrt(farthest);
+    direction = {direction[0] / norm, direction[1] / norm};
+    std::size_t lo = 0, hi = 0;
+    double minimum = infinity, maximum = -infinity;
     for (std::size_t index = 0; index < full.count; ++index) {
-        const double candidate = triangle_twice_area({}, planar[selected[1]], planar[index]);
-        if (candidate > area) {
-            area = candidate;
-            selected[2] = index;
+        const double projection = offsets[index][0] * direction[0] + offsets[index][1] * direction[1];
+        if (projection < minimum) {
+            minimum = projection;
+            lo = index;
+        }
+        if (projection > maximum) {
+            maximum = projection;
+            hi = index;
         }
     }
-    if (area <= roundoff) {
-        return collect(2);
+    if (deepest == lo || deepest == hi) {
+        return collect(std::array{std::min(lo, hi), std::max(lo, hi)});
     }
-    std::sort(selected.begin(), selected.begin() + 3);
-    const std::size_t first = selected[0], second = selected[1], third = selected[2];
-    double expansion = 0;
-    for (std::size_t index = 0; index < full.count; ++index) {
-        if (index == first || index == second || index == third) {
-            continue;
-        }
-        const double candidate = index < first || index > third ?
-            triangle_twice_area(planar[third], planar[first], planar[index]) :
-            index < second ? triangle_twice_area(planar[first], planar[second], planar[index]) :
-                             triangle_twice_area(planar[second], planar[third], planar[index]);
-        if (candidate > expansion) {
-            expansion = candidate;
-            selected[3] = index;
-        }
-    }
-    return collect(expansion <= roundoff ? 3 : 4);
+    std::array indices{lo, deepest, hi};
+    std::sort(indices.begin(), indices.end());
+    return collect(indices);
 }
 
 struct Projection {
@@ -981,15 +1027,15 @@ struct CrossedRods {
     double depth;
 };
 
-CrossedRods crossed_rods(double angle, double thickness, double scale) {
+CrossedRods crossed_rods(double angle, double thickness, double scale, double longitudinal = 1.0) {
     const double quarter_pi = std::acos(-1.0) / 4.0;
     // Roll the faces away from the cross direction so orthogonal long axes
     // do not tie the edge axis with a face normal.
     const Quat roll_a = rotation(basis[0], quarter_pi);
     const Quat roll_b = rotation(basis[0], -quarter_pi);
     const Quat turn = rotation(basis[2], angle);
-    const Vec3 anchor_a = scale * Vec3{0.17, thickness, thickness};
-    const Vec3 anchor_b = scale * Vec3{-0.23, thickness, -thickness};
+    const Vec3 anchor_a = scale * Vec3{0.17 * longitudinal, thickness, thickness};
+    const Vec3 anchor_b = scale * Vec3{-0.23 * longitudinal, thickness, -thickness};
     const double depth = 0.02 * std::min(angle, thickness) * scale;
     const Quat orientation_b = turn * roll_b;
     return {Box{scale * Vec3{1, thickness, thickness}}, {{}, roll_a},
@@ -998,37 +1044,34 @@ CrossedRods crossed_rods(double angle, double thickness, double scale) {
 }
 
 void edge_contact_examples() {
-    const auto verify = [](const CrossedRods& rods, double scale, bool world_checks) {
+    const auto verify = [](const CrossedRods& rods, double scale) {
         const auto pose = relative_transform(rods.world_a, rods.world_b);
+        const Vec3 half = rods.shape.half_extents();
+        const auto oracle = vertex_oracle(half, half, pose);
+        check(oracle.edges < 0 && oracle.edges > std::max(oracle.faces_a, oracle.faces_b) + 8 * roundoff * scale,
+              "Independent SAT projections certify strict edge dominance");
         const auto result = contacts(rods.shape, rods.shape, pose);
         verify_sat(rods.shape, rods.shape, pose, result, Feature::Edge);
         check(result.axis.edge_a == 0 && result.axis.edge_b == 0, "Both supporting edges follow the rods");
         check(near(result.points[0].separation, -rods.depth, scale), "Analytical edge depth");
-        if (world_checks) {
-            check(near(result.points[0].local_point_a, rods.anchor_a, scale) &&
-                  near(result.points[0].local_point_b, rods.anchor_b, scale), "Analytical finite edge anchors");
-            const Transform common{scale * Vec3{0.1, -0.3, 0.2}, rotation({1, 2, 3}, 0.45)};
-            const auto moved_a = common * rods.world_a, moved_b = common * rods.world_b;
-            const auto forward = relative_transform(moved_a, moved_b);
-            const auto reverse = relative_transform(moved_b, moved_a);
-            const auto moved = contacts(rods.shape, rods.shape, forward);
-            const auto swapped = contacts(rods.shape, rods.shape, reverse);
-            verify_sat(rods.shape, rods.shape, forward, moved, Feature::Edge);
-            verify_sat(rods.shape, rods.shape, reverse, swapped, Feature::Edge);
-            compare_world_contacts(result, moved, moved_a, moved_b, scale, false);
-            compare_world_contacts(result, swapped, moved_a, moved_b, scale, true);
-        }
+        check(near(result.points[0].local_point_a, rods.anchor_a, scale) &&
+              near(result.points[0].local_point_b, rods.anchor_b, scale), "Analytical finite edge anchors");
+        const Transform common{scale * Vec3{0.1, -0.3, 0.2}, rotation({1, 2, 3}, 0.45)};
+        const auto moved_a = common * rods.world_a, moved_b = common * rods.world_b;
+        const auto forward = relative_transform(moved_a, moved_b);
+        const auto reverse = relative_transform(moved_b, moved_a);
+        const auto moved = contacts(rods.shape, rods.shape, forward);
+        const auto swapped = contacts(rods.shape, rods.shape, reverse);
+        verify_sat(rods.shape, rods.shape, forward, moved, Feature::Edge);
+        verify_sat(rods.shape, rods.shape, reverse, swapped, Feature::Edge);
+        compare_world_contacts(result, moved, moved_a, moved_b, scale, false);
+        compare_world_contacts(result, swapped, moved_a, moved_b, scale, true);
     };
-    verify(crossed_rods(std::acos(-1.0) / 2, 0.2, 1), 1, true);
+    verify(crossed_rods(std::acos(-1.0) / 2, 0.2, 1), 1);
     for (double thickness : {1e-4, 1e-6, 1e-10}) {
         for (double scale : {1e-80, 1.0, 1e80, 1e-120, 1e120}) {
-            verify(crossed_rods(0.73, thickness, scale), scale, true);
+            verify(crossed_rods(0.73, thickness, scale), scale);
         }
-    }
-    for (double angle : {1e-3, 1e-6}) {
-        // Small angles amplify pose rounding along the edges. Check the
-        // reconstructed geometry and depth without demanding exact parameters.
-        verify(crossed_rods(angle, 0.2, 1), 1, false);
     }
     const auto tiny = crossed_rods(1e-15, 0.2, 1);
     const auto pose = relative_transform(tiny.world_a, tiny.world_b);
@@ -1047,23 +1090,143 @@ void edge_contact_examples() {
           "Infinite-line intersection outside a finite edge is rejected without clamping");
 }
 
+void near_parallel_edge_parameters() {
+    for (const auto& [angle, longitudinal] : {PlanePoint{1e-3, 1}, PlanePoint{1e-6, 1}, PlanePoint{1e-6, 4}}) {
+        const auto rods = crossed_rods(angle, 0.2, 1, longitudinal);
+        const auto pose = relative_transform(rods.world_a, rods.world_b);
+        const auto result = contacts(rods.shape, rods.shape, pose);
+        verify_sat(rods.shape, rods.shape, pose, result, Feature::Edge);
+        check(result.axis.edge_a == 0 && result.axis.edge_b == 0, "Both supporting edges follow the rods");
+        check(near(result.points[0].separation, -rods.depth), "Analytical near-parallel depth");
+
+        const Vec3 half = rods.shape.half_extents();
+        const double scale = geometry_scale(half, half, pose);
+        const double bound = roundoff * scale / std::sin(angle);
+        const auto& point = result.points[0];
+        const auto on_edge = [&](Vec3 local, Vec3 anchor) {
+            return local.y == anchor.y && local.z == anchor.z && std::abs(local.x) - half.x <= roundoff * half.x;
+        };
+        check(on_edge(point.local_point_a, rods.anchor_a) && on_edge(point.local_point_b, rods.anchor_b),
+              "Near-parallel anchors lie on the analytical finite edges");
+        const double error_a = magnitude(point.local_point_a - rods.anchor_a);
+        check(error_a <= bound && magnitude(point.local_point_b - rods.anchor_b) <= bound,
+              "Analytical parameters match within the skew-line conditioning bound");
+        if (longitudinal > 1) {
+            const Vec3 da = basis[0], db = transform_direction(pose, basis[0]);
+            const Vec3 offset = transform_point(pose, {0, rods.anchor_b.y, rods.anchor_b.z}) -
+                                Vec3{0, rods.anchor_a.y, rods.anchor_a.z};
+            const double b = dot(da, db);
+            const double naive = (dot(da, offset) - b * dot(db, offset)) / (1 - b * b);
+            const double naive_error = std::abs(naive - rods.anchor_a.x);
+            check(naive_error > bound && naive_error > 10 * error_a,
+                  "Longitudinal cancellation makes the naive parameter measurably less accurate");
+        }
+    }
+}
+
 bool same_point(const ContactPoint& first, const ContactPoint& second) {
     return magnitude(first.local_point_a - second.local_point_a) == 0 &&
            magnitude(first.local_point_b - second.local_point_b) == 0 &&
            first.separation == second.separation;
 }
 
-void verify_reduction(const Result& full, const Result& reduced) {
+std::size_t verify_reduction(const Result& full, const Result& reduced) {
     check(reduced.count > 0 && reduced.count <= 4, "Reduced face has at most four points");
     std::size_t next = 0;
-    double deepest = infinity, retained = infinity;
-    for (std::size_t index = 0; index < full.count; ++index) {
-        deepest = std::min(deepest, full.points[index].separation);
-        if (next < reduced.count && same_point(full.points[index], reduced.points[next])) {
-            retained = std::min(retained, reduced.points[next++].separation);
+    std::size_t deepest = 0;
+    for (std::size_t index = 1; index < full.count; ++index) {
+        if (full.points[index].separation < full.points[deepest].separation) {
+            deepest = index;
         }
     }
-    check(next == reduced.count && deepest == retained, "Exact ordered subset retains a deepest point");
+    bool retained = false;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        if (next < reduced.count && same_point(full.points[index], reduced.points[next])) {
+            retained |= index == deepest;
+            ++next;
+        }
+    }
+    check(next == reduced.count && retained, "Exact ordered subset retains the first deepest point");
+    return deepest;
+}
+
+struct AreaOracle { double best, runner_up, selected; };
+
+AreaOracle brute_force_area_oracle(const Result& full, const Result& reduced, unsigned eligible) {
+    // Independently scale by bounding-box widths and enumerate vertex sets as masks.
+    const auto planar = [&](const ContactPoint& contact) {
+        const Vec3 point = full.axis.feature == Feature::FaceA ? contact.local_point_a : contact.local_point_b;
+        return PlanePoint{component(point, (full.axis.face + 1) % 3), component(point, (full.axis.face + 2) % 3)};
+    };
+    PlanePoint lower = planar(full.points[0]), upper = lower;
+    for (std::size_t index = 1; index < full.count; ++index) {
+        const auto point = planar(full.points[index]);
+        for (std::size_t axis = 0; axis < 2; ++axis) {
+            lower[axis] = std::min(lower[axis], point[axis]);
+            upper[axis] = std::max(upper[axis], point[axis]);
+        }
+    }
+    const PlanePoint width{upper[0] - lower[0], upper[1] - lower[1]};
+    const auto scaled = [&](const ContactPoint& contact) {
+        auto point = planar(contact);
+        for (std::size_t axis = 0; axis < 2; ++axis) {
+            point[axis] = width[axis] > 0 ? (point[axis] - lower[axis]) / width[axis] : 0;
+        }
+        return point;
+    };
+    const auto shoelace = [](const auto& points, std::size_t count) {
+        double sum = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& a = points[index];
+            const auto& b = points[(index + 1) % count];
+            sum += a[0] * b[1] - a[1] * b[0];
+        }
+        return 0.5 * std::abs(sum);
+    };
+    std::array<PlanePoint, Polygon::capacity> scaled_full{};
+    for (std::size_t index = 0; index < full.count; ++index) {
+        scaled_full[index] = scaled(full.points[index]);
+    }
+    std::array<PlanePoint, 4> subset{};
+    AreaOracle oracle{-infinity, -infinity, 0};
+    for (unsigned mask = 1; mask < (1u << full.count); ++mask) {
+        if ((mask & eligible) == 0 || std::popcount(mask) > 4) continue;
+        std::size_t count = 0;
+        for (std::size_t index = 0; index < full.count; ++index) {
+            if (mask & (1u << index)) subset[count++] = scaled_full[index];
+        }
+        const double area = shoelace(subset, count);
+        if (area > oracle.best) {
+            oracle.runner_up = oracle.best;
+            oracle.best = area;
+        } else {
+            oracle.runner_up = std::max(oracle.runner_up, area);
+        }
+    }
+    for (std::size_t index = 0; index < reduced.count; ++index) {
+        subset[index] = scaled(reduced.points[index]);
+    }
+    oracle.selected = shoelace(subset, reduced.count);
+    return oracle;
+}
+
+void verify_optimal_reduction(const Result& full, const Result& reduced) {
+    const std::size_t deepest = verify_reduction(full, reduced);
+    const auto oracle = brute_force_area_oracle(full, reduced, 1u << deepest);
+    check(near(oracle.selected, oracle.best), "Independent shoelace oracle confirms optimal support area");
+}
+
+void verify_unique_reduction(const Result& full, const Result& reduced, double scale) {
+    const std::size_t deepest = verify_reduction(full, reduced);
+    const double separation = full.points[deepest].separation;
+    double second_deepest = infinity;
+    for (std::size_t index = 0; index < full.count; ++index) {
+        if (index != deepest) second_deepest = std::min(second_deepest, full.points[index].separation);
+    }
+    check(second_deepest - separation > 16 * roundoff * scale, "Deepest point is separated from runner-up");
+    const auto oracle = brute_force_area_oracle(full, reduced, 1u << deepest);
+    check(near(oracle.selected, oracle.best), "Independent shoelace oracle confirms unique optimal area");
+    check(oracle.best - oracle.runner_up > 1e-3 * oracle.best, "Optimal vertex set is separated from runner-up");
 }
 
 bool verify_sample_reduction(const Box& a, const Box& b, const Transform& pose, const Result& full) {
@@ -1071,7 +1234,7 @@ bool verify_sample_reduction(const Box& a, const Box& b, const Transform& pose, 
         return false;
     }
     const auto reduced = reduce_face_manifold(full);
-    verify_reduction(full, reduced);
+    verify_optimal_reduction(full, reduced);
     verify_geometry(a, b, pose, reduced);
     return true;
 }
@@ -1088,18 +1251,94 @@ double patch_area(const Result& result, double scale) {
     return 0.5 * length(area);
 }
 
+void thin_and_greedy_reduction_examples() {
+    Result hexagon{{Feature::FaceA, basis[1], -1, 1}};
+    for (Vec3 point : {Vec3{7, 0, 6}, Vec3{-1, 0, 9}, Vec3{-12, 0, 4},
+                       Vec3{-10, 0, -6}, Vec3{-3, 0, -12}, Vec3{7, 0, -6}}) {
+        hexagon.points[hexagon.count++] = {point, point - basis[1], -1};
+    }
+    hexagon.points[0].separation = -2;
+    hexagon.points[0].local_point_b = hexagon.points[0].local_point_b - basis[1];
+    const auto optimal = reduce_face_manifold(hexagon);
+    verify_optimal_reduction(hexagon, optimal);
+    // Greedy picks vertex 3 (farthest), 5 (largest triangle), then 2 (largest expansion).
+    Result greedy{hexagon.axis};
+    for (std::size_t index : {0u, 2u, 3u, 5u}) {
+        greedy.points[greedy.count++] = hexagon.points[index];
+    }
+    const double optimal_area = patch_area(optimal, 1), greedy_area = patch_area(greedy, 1);
+    check(optimal.count == 4 && near(optimal_area, 221.0, 221.0) &&
+          near(greedy_area, 199.0, 199.0) && optimal_area > greedy_area,
+          "Global optimum beats the greedy hexagon reduction");
+
+    const std::array outline{PlanePoint{-0.5, -0.5}, PlanePoint{0, -0.5}, PlanePoint{0.5, -0.5},
+                             PlanePoint{0.5, 0.5}, PlanePoint{0, 0.5}, PlanePoint{-0.5, 0.5}};
+    Result centered{hexagon.axis}, shifted{hexagon.axis}, oblique{hexagon.axis};
+    const double cosine = std::sqrt(0.5);
+    for (auto [x, z] : outline) {
+        const Vec3 thin{x, 0.5, 1e-15 * z};
+        const Vec3 translated{x, 0.5, 1 + 1e-15 * (z + 0.5)};
+        const Vec3 rotated{cosine * (x - 1e-12 * z), 0.5, cosine * (x + 1e-12 * z)};
+        centered.points[centered.count++] = {thin, thin - basis[1], -1};
+        shifted.points[shifted.count++] = {translated, translated - basis[1], -1};
+        oblique.points[oblique.count++] = {rotated, rotated - basis[1], -1};
+    }
+    for (const Result* full : {&centered, &oblique}) {
+        const auto reduced = reduce_face_manifold(*full);
+        const auto deepest = verify_reduction(*full, reduced);
+        check(reduced.count == 4, "Resolved thin planar patch retains four points");
+        const auto oracle = brute_force_area_oracle(*full, reduced, 1u << deepest);
+        check(std::abs(oracle.selected - oracle.best) <= 8 * std::numeric_limits<double>::epsilon(),
+              "Thin polygon area agrees with the shoelace oracle to rounding precision");
+    }
+    const auto span = reduce_face_manifold(shifted);
+    const auto deepest = verify_reduction(shifted, span);
+    const auto shifted_area = brute_force_area_oracle(shifted, span, 1u << deepest);
+    check(near(shifted_area.best, 1) && shifted_area.selected == 0,
+          "Shifted patch still has scaled area before the uncertainty test");
+    check(span.count == 2 && span.points[0].local_point_a.x == -0.5 && span.points[1].local_point_a.x == 0.5,
+          "Shifted thin patch is numerically collinear and preserves the full span");
+}
+
 void manifold_reduction_examples() {
+    const Transform common{{1, -2, 3}, rotation({1, 2, 3}, 0.4)};
+    const auto verify_octagon = [](const Box& unit, const Transform& pose, double scale,
+                                   const Result& full, const Result& reduced) {
+        check(full.count == 8 && reduced.count == 4, "Regular octagon reduces to four points");
+        verify_optimal_reduction(full, reduced);
+        verify_geometry(unit, unit, pose, reduced);
+        for (std::size_t index = 1; index < full.count; ++index) {
+            check(near(full.points[0].separation, full.points[index].separation, scale),
+                  "Regular octagon vertices share the deepest separation within roundoff");
+        }
+        // The two alternating squares tie across the tied deepest vertices.
+        const auto oracle = brute_force_area_oracle(full, reduced, (1u << full.count) - 1u);
+        check(oracle.best - oracle.runner_up <= roundoff && near(oracle.selected, oracle.best),
+              "Two distinct inscribed squares tie for maximum area");
+        const double corner = (std::sqrt(2.0) - 1.0) / 2.0;
+        check(near(patch_area(reduced, scale), 2 * (0.25 + corner * corner)), "Maximum inscribed square area");
+    };
     for (double scale : {1e-80, 1.0, 1e80}) {
         const Box unit{scale * Vec3{0.5, 0.5, 0.5}};
         const Transform pose{{0, 0.9 * scale, 0}, rotation(basis[1], std::acos(-1.0) / 4)};
         auto full = contacts(unit, unit, pose);
-        check(full.count == 8, "Reduction receives the unclipped eight-point contact patch");
         const auto reduced = reduce_face_manifold(full);
-        check(reduced.count == 4, "Octagon reduces to four points");
-        verify_reduction(full, reduced);
-        verify_geometry(unit, unit, pose, reduced);
-        const double corner = (std::sqrt(2.0) - 1.0) / 2.0;
-        check(near(patch_area(reduced, scale), 2 * (0.25 + corner * corner)), "Maximum inscribed square area");
+        verify_octagon(unit, pose, scale, full, reduced);
+        if (scale == 1.0) {
+            const auto moved_b = common * pose;
+            const auto forward = relative_transform(common, moved_b);
+            const auto reverse = relative_transform(moved_b, common);
+            const auto moved = contacts(unit, unit, forward);
+            const auto swapped = contacts(unit, unit, reverse);
+            const auto reduced_moved = reduce_face_manifold(moved);
+            const auto reduced_swapped = reduce_face_manifold(swapped);
+            verify_octagon(unit, forward, scale, moved, reduced_moved);
+            verify_octagon(unit, reverse, scale, swapped, reduced_swapped);
+            const Vec3 normal = transform_direction(common, reduced.axis.normal);
+            check(near(transform_direction(common, reduced_moved.axis.normal), normal) &&
+                  near(transform_direction(moved_b, reduced_swapped.axis.normal), -normal),
+                  "Tied octagon world normal transforms and reverses");
+        }
         for (std::size_t count = 1; count <= 4; ++count) {
             full.count = count;
             const auto passed = reduce_face_manifold(full);
@@ -1123,16 +1362,38 @@ void manifold_reduction_examples() {
     const auto endpoints = reduce_face_manifold(line);
     check(endpoints.count == 2 && same_point(endpoints.points[0], line.points[0]) &&
           same_point(endpoints.points[1], line.points[4]), "Collinear points reduce to endpoints");
+    verify_optimal_reduction(line, endpoints);
+    line.points[2].separation = -2;
+    line.points[2].local_point_b = line.points[2].local_point_b - basis[1];
+    const auto interior = reduce_face_manifold(line);
+    verify_optimal_reduction(line, interior);
+    check(interior.count == 3 && same_point(interior.points[0], line.points[0]) &&
+          same_point(interior.points[1], line.points[2]) && same_point(interior.points[2], line.points[4]),
+          "Collinear reduction preserves an interior deepest point and both span endpoints");
+    auto collapsed = line;
+    for (std::size_t index = 0; index < collapsed.count; ++index) {
+        collapsed.points[index].local_point_a = {};
+    }
+    const auto single = reduce_face_manifold(collapsed);
+    verify_reduction(collapsed, single);
+    check(single.count == 1, "Zero tangential spans preserve only the deepest point");
     Result triangle{{Feature::FaceA, basis[1], -1, 1}};
     for (Vec3 point : {Vec3{}, Vec3{1, 0, 0}, Vec3{2, 0, 0}, Vec3{1, 0, 1}, Vec3{0, 0, 2}, Vec3{0, 0, 1}}) {
         triangle.points[triangle.count++] = {point, point - basis[1], -1};
     }
     const auto corners = reduce_face_manifold(triangle);
-    verify_reduction(triangle, corners);
+    verify_optimal_reduction(triangle, corners);
     check(corners.count == 3 && near(patch_area(corners, 1), 2), "Redundant triangle midpoints are discarded");
+    triangle.points[1].separation = -2;
+    triangle.points[1].local_point_b = triangle.points[1].local_point_b - basis[1];
+    const auto with_midpoint = reduce_face_manifold(triangle);
+    verify_optimal_reduction(triangle, with_midpoint);
+    check(with_midpoint.count == 4 && near(patch_area(with_midpoint, 1), 2) &&
+          same_point(with_midpoint.points[0], triangle.points[0]) && same_point(with_midpoint.points[1], triangle.points[1]) &&
+          same_point(with_midpoint.points[2], triangle.points[2]) && same_point(with_midpoint.points[3], triangle.points[4]),
+          "Triangle keeps a deepest midpoint and all three corners");
 
     const Box unit{{0.5, 0.5, 0.5}};
-    const Transform common{{1, -2, 3}, rotation({1, 2, 3}, 0.4)};
     struct TiltedPatch { double height, tilt; std::size_t count; };
     for (const auto& fixture : {TiltedPatch{0.997, 0.015, 5}, TiltedPatch{0.950, 0.015, 6},
                                 TiltedPatch{0.991, 0.015, 7}, TiltedPatch{0.952, 0.075, 8}}) {
@@ -1140,24 +1401,19 @@ void manifold_reduction_examples() {
                              rotation({1, 0, 0.7}, fixture.tilt) * rotation(basis[1], 0.55)};
         const auto full = contacts(unit, unit, pose);
         check(full.count == fixture.count && full.axis.feature == Feature::FaceB, "Asymmetric tilted patch size");
-        double deepest = 0;
-        for (std::size_t index = 0; index < full.count; ++index) {
-            deepest = std::min(deepest, full.points[index].separation);
-        }
-        std::size_t ties = 0;
-        for (std::size_t index = 0; index < full.count; ++index) {
-            ties += near(full.points[index].separation, deepest);
-        }
-        check(ties == 1, "Tilted patch has a unique deepest point");
         const auto reduced = reduce_face_manifold(full);
         check(reduced.count == 4 && patch_area(reduced, 1) > 0, "Tilted patch reduces to a nondegenerate quadrilateral");
-        verify_reduction(full, reduced);
+        verify_unique_reduction(full, reduced, 4);
         verify_geometry(unit, unit, pose, reduced);
         const Transform moved_b = common * pose;
         const auto forward = relative_transform(common, moved_b);
         const auto reverse = relative_transform(moved_b, common);
-        const auto moved = reduce_face_manifold(contacts(unit, unit, forward));
-        const auto swapped = reduce_face_manifold(contacts(unit, unit, reverse));
+        const auto moved_full = contacts(unit, unit, forward);
+        const auto swapped_full = contacts(unit, unit, reverse);
+        const auto moved = reduce_face_manifold(moved_full);
+        const auto swapped = reduce_face_manifold(swapped_full);
+        verify_unique_reduction(moved_full, moved, 4);
+        verify_unique_reduction(swapped_full, swapped, 4);
         verify_geometry(unit, unit, forward, moved);
         verify_geometry(unit, unit, reverse, swapped);
         compare_world_contacts(reduced, moved, common, moved_b, 4, false);
@@ -1171,33 +1427,48 @@ void manifold_reduction_examples() {
     const Transform pose{{0, 0.5 + 0.5 / std::cos(tilt) - 0.9 * std::tan(tilt), 0},
                          rotation(basis[2], tilt)};
     const Transform to_incident = inverse(pose);
-    Polygon polygon;
-    for (std::size_t index = 0; index < 8; ++index) {
-        const double angle = static_cast<double>(index) * std::acos(-1.0) / 4;
+    std::array<Vec3, 8> local_incident{};
+    for (std::size_t index = 0; index < local_incident.size(); ++index) {
+        const double angle = static_cast<double>(index) * std::acos(-1.0) / 4 + (index == 2 ? 0.13 : 0.0);
         const double x = std::cos(angle);
         const Vec3 point{x, 0.5 + (x - 0.9) * std::tan(tilt), std::sin(angle)};
-        check(polygon.append({point, transform_point(to_incident, point)}, roundoff), "Tilted incident patch");
+        local_incident[index] = transform_point(to_incident, point);
     }
-    check(clip(polygon, 1, 1, 0.5, roundoff) && polygon.count == 9, "Depth clipping produces nine inputs");
-    Result nine{{Feature::FaceA, basis[1], -1.9 * std::tan(tilt), 1}};
-    for (std::size_t index = 0; index < polygon.count; ++index) {
-        const auto& vertex = polygon.vertices[index];
-        nine.points[nine.count++] = {{vertex.ref.x, 0.5, vertex.ref.z}, vertex.incident, vertex.ref.y - 0.5};
-    }
+    const auto clip_nine = [&](const Transform& relative) {
+        Polygon polygon;
+        for (Vec3 point : local_incident) {
+            check(polygon.append({transform_point(relative, point), point}, roundoff), "Tilted incident patch");
+        }
+        check(clip(polygon, 1, 1, 0.5, roundoff) && polygon.count == 9, "Depth clipping produces nine inputs");
+        Result result{{Feature::FaceA, basis[1], -1.9 * std::tan(tilt), 1}};
+        for (std::size_t index = 0; index < polygon.count; ++index) {
+            const auto& vertex = polygon.vertices[index];
+            result.points[result.count++] = {{vertex.ref.x, 0.5, vertex.ref.z}, vertex.incident, vertex.ref.y - 0.5};
+        }
+        return result;
+    };
+    const auto nine = clip_nine(pose);
     const auto reduced_nine = reduce_face_manifold(nine);
     check(reduced_nine.count == 4 && patch_area(reduced_nine, 1) > 0, "Nine-input patch retains area");
-    verify_reduction(nine, reduced_nine);
+    verify_unique_reduction(nine, reduced_nine, 4);
     verify_geometry(reference, incident, pose, reduced_nine);
-    Result reversed_nine = nine;
+    const auto moved_b = common * pose;
+    const auto forward = relative_transform(common, moved_b);
+    const auto reverse = relative_transform(moved_b, common);
+    const auto moved_full = clip_nine(forward);
+    Result reversed_nine = moved_full;
     reversed_nine.axis.feature = Feature::FaceB;
-    reversed_nine.axis.normal = transform_direction(to_incident, -basis[1]);
+    reversed_nine.axis.normal = transform_direction(reverse, -basis[1]);
     for (std::size_t index = 0; index < nine.count; ++index) {
-        reversed_nine.points[index].local_point_a = nine.points[index].local_point_b;
-        reversed_nine.points[index].local_point_b = nine.points[index].local_point_a;
+        std::swap(reversed_nine.points[index].local_point_a, reversed_nine.points[index].local_point_b);
     }
+    const auto moved_nine = reduce_face_manifold(moved_full);
     const auto swapped_nine = reduce_face_manifold(reversed_nine);
-    verify_reduction(reversed_nine, swapped_nine);
-    verify_geometry(incident, reference, to_incident, swapped_nine);
+    verify_unique_reduction(moved_full, moved_nine, 4);
+    verify_unique_reduction(reversed_nine, swapped_nine, 4);
+    verify_geometry(reference, incident, forward, moved_nine);
+    verify_geometry(incident, reference, reverse, swapped_nine);
+    compare_world_contacts(reduced_nine, moved_nine, common, moved_b, 4, false);
     compare_world_contacts(reduced_nine, swapped_nine, common, common * pose, 4, true);
     std::cout << "Face reduction: 5–9 inputs, octagon area, pass-through and degenerate patches passed\n";
 }
@@ -1438,8 +1709,10 @@ int main() {
     randomized_geometry();
     randomized_thin_geometry();
     edge_contact_examples();
+    near_parallel_edge_parameters();
     edge_impulse_example();
     manifold_reduction_examples();
+    thin_and_greedy_reduction_examples();
     coupled_example(false);
     coupled_example(true);
     std::cout << "box_box_contact_experiment: " << checks << " checks passed\n";
