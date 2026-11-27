@@ -1,4 +1,5 @@
 #include "physics/geometry/contact.h"
+#include "box_box_manifold.h"
 #include "physics/geometry/shapes.h"
 #include "physics/math/quat.h"
 #include "physics/math/transform.h"
@@ -136,6 +137,42 @@ ContactResult generate_contact(const ConvexShape& a, const ConvexShape& b, const
         return {};
     }
     return {ContactStatus::Generated, contact};
+}
+
+ContactManifoldResult generate_contact_manifold(const ConvexShape& a, const ConvexShape& b,
+                                                 const Transform& b_to_a) {
+    constexpr double roundoff = 64.0 * std::numeric_limits<double>::epsilon();
+    const auto& rotation = b_to_a.rotation;
+    if (a.valueless_by_exception() || b.valueless_by_exception() || !finite(b_to_a.translation) ||
+        !std::isfinite(rotation.w) || !finite({rotation.x, rotation.y, rotation.z}) ||
+        !(std::abs(math::norm_squared(rotation) - 1.0) <= roundoff)) {
+        return {ContactManifoldStatus::InvalidInput, {}};
+    }
+    if (std::holds_alternative<Capsule>(a) || std::holds_alternative<Capsule>(b)) {
+        return {ContactManifoldStatus::UnsupportedPair, {}};
+    }
+    const auto* box_a = std::get_if<Box>(&a);
+    const auto* box_b = std::get_if<Box>(&b);
+    if (box_a && box_b) {
+        return detail::box_box_manifold(*box_a, *box_b, b_to_a);
+    }
+    const auto result = generate_contact(a, b, b_to_a, 0.0);
+    if (result.status == ContactStatus::Separated) {
+        return {ContactManifoldStatus::Separated, {}};
+    }
+    if (result.status != ContactStatus::Generated) {
+        return {};
+    }
+    const auto& [normal, point] = *result.contact;
+    const Vec3 residual = math::transform_point(b_to_a, point.local_point_b) - point.local_point_a -
+                          point.separation * normal;
+    const double scale = std::max({max_component(b_to_a.translation), max_component(point.local_point_a),
+                                   max_component(point.local_point_b), std::abs(point.separation)});
+    if (!finite(residual) || max_component(residual) > roundoff * scale ||
+        !(std::abs(math::length_squared(normal) - 1.0) <= roundoff)) {
+        return {};
+    }
+    return {ContactManifoldStatus::Generated, ContactManifold{normal, {point}, 1}};
 }
 
 } // namespace physics::geometry
