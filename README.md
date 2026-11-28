@@ -1,4 +1,4 @@
-# Buro Engine
+# Felix
 
 A minimal C++20 foundation for a 3D physics engine. Currently implemented:
 `Vec3`, `Mat3`, `Quat`, rigid `Transform`, mass properties, independent rigid-body
